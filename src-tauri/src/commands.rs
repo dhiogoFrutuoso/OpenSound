@@ -368,8 +368,10 @@ pub async fn preview_remote_audio(
     let ext = Path::new(&url)
         .extension()
         .and_then(|e| e.to_str())
-        .or(Some("mp3"));
-    state.audio.play_remote_preview(url, bytes, ext)
+        .map(|s| s.to_string());
+    state
+        .audio
+        .play_remote_preview(url, bytes, ext.as_deref().or(Some("mp3")))
 }
 
 #[tauri::command]
