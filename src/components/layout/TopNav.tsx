@@ -55,7 +55,7 @@ export const TopNav: React.FC = () => {
             OpenSound
           </span>
           <span className="text-[10px] font-mono tabular-nums text-ink-muted">
-            v0.1.1
+            v0.1.2
           </span>
         </div>
       </div>

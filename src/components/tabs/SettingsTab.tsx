@@ -316,7 +316,7 @@ export const SettingsTab: React.FC = () => {
         <div className="px-3.5 py-2.5 rounded-[4px] bg-chassis-950 border border-chassis-700/70 flex flex-wrap items-center justify-between gap-3 text-[11px] font-mono text-ink-muted">
           <div className="flex items-center gap-2">
             <ShieldCheck className="w-3.5 h-3.5 text-signal-amber" />
-            <span>OpenSound v0.1.1 (Fase 1) | dev.opensound.app</span>
+            <span>OpenSound v0.1.2 (Fase 1) | dev.opensound.app</span>
           </div>
           <span>Licença MIT</span>
         </div>

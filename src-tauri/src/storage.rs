@@ -387,7 +387,14 @@ pub fn sanitize_filename_stem(raw: &str) -> String {
         })
         .collect();
     let trimmed = cleaned.trim().trim_matches('.').trim().to_string();
-    let limited: String = trimmed.chars().take(80).collect();
+    let limited: String = trimmed
+        .chars()
+        .take(80)
+        .collect::<String>()
+        .trim()
+        .trim_matches('.')
+        .trim()
+        .to_string();
 
     if limited.is_empty() {
         return format!("audio_{}", unix_timestamp_secs());

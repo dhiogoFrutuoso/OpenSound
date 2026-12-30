@@ -12,6 +12,7 @@ use serde_json::Value;
 use tauri::ipc::Channel;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
+use uuid::Uuid;
 
 use crate::error::{AppError, AppResult};
 use crate::models::{
@@ -439,8 +440,16 @@ pub async fn download_youtube_audio(
         .and_then(|s| s.to_str())
         .unwrap_or(&sanitized_stem)
         .to_string();
-    let output_template = target_dir
-        .join(format!("{final_stem}.%(ext)s"))
+
+    // Download into an isolated pure-ASCII staging directory inside `%TEMP%` so `yt-dlp` and
+    // `ffmpeg` never choke on non-ASCII characters (`°`, accents), `%` format specifiers, or
+    // Windows codepage issues (`[Errno 22] Invalid argument`). Move the final `.mp3` atomically.
+    let staging_dir = env::temp_dir().join(format!("opensound_yt_{}", Uuid::new_v4()));
+    fs::create_dir_all(&staging_dir)
+        .map_err(|e| AppError::io("Falha ao criar pasta temporária de download", e))?;
+    let temp_stem = "opensound_audio";
+    let output_template = staging_dir
+        .join(format!("{temp_stem}.%(ext)s"))
         .to_string_lossy()
         .to_string();
 
@@ -458,11 +467,19 @@ pub async fn download_youtube_audio(
         "--no-playlist".to_string(),
         "--newline".to_string(),
         "--progress".to_string(),
+        "--encoding".to_string(),
+        "utf-8".to_string(),
+        "--windows-filenames".to_string(),
         "--ffmpeg-location".to_string(),
         ffmpeg_dir,
         "-o".to_string(),
         output_template,
     ];
+
+    if let Some(js_runtime) = detect_js_runtime() {
+        args.push("--js-runtimes".to_string());
+        args.push(js_runtime);
+    }
 
     let start = request
         .start_time
@@ -478,9 +495,15 @@ pub async fn download_youtube_audio(
     if start.is_some() || end.is_some() {
         let start_val = start.unwrap_or("00:00");
         let end_val = end.unwrap_or("inf");
-        validate_trim_timestamp(start_val)?;
+        if let Err(err) = validate_trim_timestamp(start_val) {
+            let _ = fs::remove_dir_all(&staging_dir);
+            return Err(err);
+        }
         if end_val != "inf" {
-            validate_trim_timestamp(end_val)?;
+            if let Err(err) = validate_trim_timestamp(end_val) {
+                let _ = fs::remove_dir_all(&staging_dir);
+                return Err(err);
+            }
         }
         args.push("--download-sections".to_string());
         args.push(format!("*{start_val}-{end_val}"));
@@ -500,24 +523,27 @@ pub async fn download_youtube_audio(
 
     let mut cmd = Command::new(yt_dlp);
     cmd.args(&args)
+        .env("PYTHONUTF8", "1")
+        .env("PYTHONIOENCODING", "utf-8")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
     #[cfg(target_os = "windows")]
     cmd.creation_flags(CREATE_NO_WINDOW);
 
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| AppError::Download(format!("Falha ao iniciar yt-dlp: {e}")))?;
+    let mut child = cmd.spawn().map_err(|e| {
+        let _ = fs::remove_dir_all(&staging_dir);
+        AppError::Download(format!("Falha ao iniciar yt-dlp: {e}"))
+    })?;
 
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| AppError::Download("Não foi possível capturar saída do yt-dlp.".to_string()))?;
-    let stderr = child
-        .stderr
-        .take()
-        .ok_or_else(|| AppError::Download("Não foi possível capturar erros do yt-dlp.".to_string()))?;
+    let stdout = child.stdout.take().ok_or_else(|| {
+        let _ = fs::remove_dir_all(&staging_dir);
+        AppError::Download("Não foi possível capturar saída do yt-dlp.".to_string())
+    })?;
+    let stderr = child.stderr.take().ok_or_else(|| {
+        let _ = fs::remove_dir_all(&staging_dir);
+        AppError::Download("Não foi possível capturar erros do yt-dlp.".to_string())
+    })?;
 
     let channel_for_out = on_progress.clone();
     let stdout_task = tokio::spawn(async move {
@@ -556,15 +582,16 @@ pub async fn download_youtube_audio(
         errors
     });
 
-    let exit = child
-        .wait()
-        .await
-        .map_err(|e| AppError::Download(format!("Erro aguardando término do yt-dlp: {e}")))?;
+    let exit = child.wait().await.map_err(|e| {
+        let _ = fs::remove_dir_all(&staging_dir);
+        AppError::Download(format!("Erro aguardando término do yt-dlp: {e}"))
+    })?;
 
     let _ = stdout_task.await;
     let stderr_lines = stderr_task.await.unwrap_or_default();
 
     if !exit.success() {
+        let _ = fs::remove_dir_all(&staging_dir);
         let err_msg = stderr_lines
             .into_iter()
             .rev()
@@ -581,6 +608,29 @@ pub async fn download_youtube_audio(
         return Err(AppError::Download(err_msg));
     }
 
+    let staged_mp3 = staging_dir.join(format!("{temp_stem}.mp3"));
+    if !staged_mp3.is_file() {
+        let _ = fs::remove_dir_all(&staging_dir);
+        return Err(AppError::Download(
+            "O yt-dlp concluiu, mas o arquivo MP3 convertido não foi encontrado.".to_string(),
+        ));
+    }
+
+    // Move across drives safely (rename first, fallback to copy + remove)
+    if fs::rename(&staged_mp3, &unique_mp3_path).is_err() {
+        if let Err(err) = fs::copy(&staged_mp3, &unique_mp3_path) {
+            let _ = fs::remove_dir_all(&staging_dir);
+            return Err(AppError::io(
+                format!(
+                    "Falha ao mover MP3 para '{}'",
+                    unique_mp3_path.display()
+                ),
+                err,
+            ));
+        }
+    }
+    let _ = fs::remove_dir_all(&staging_dir);
+
     send_download_progress(
         on_progress,
         "youtube",
@@ -594,6 +644,25 @@ pub async fn download_youtube_audio(
         request.category,
         &format!("{final_stem}.mp3"),
     ))
+}
+
+/// Detects an available JS runtime (`deno`, `node`, or `bun`) on `PATH` so `yt-dlp` can solve
+/// YouTube player signature challenges without hitting HTTP 403.
+fn detect_js_runtime() -> Option<String> {
+    let candidates = [
+        ("deno", "deno.exe"),
+        ("node", "node.exe"),
+        ("bun", "bun.exe"),
+    ];
+    let path_var = env::var_os("PATH")?;
+    for (runtime_name, exe_name) in candidates {
+        for dir in env::split_paths(&path_var) {
+            if dir.join(exe_name).is_file() {
+                return Some(runtime_name.to_string());
+            }
+        }
+    }
+    None
 }
 
 pub fn validate_trim_timestamp(ts: &str) -> AppResult<()> {
