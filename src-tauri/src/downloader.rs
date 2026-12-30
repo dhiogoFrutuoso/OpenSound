@@ -1,0 +1,857 @@
+use std::env;
+use std::fs::{self, File};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::time::Duration;
+
+use futures_util::StreamExt;
+use reqwest::Client;
+use scraper::{Html, Selector};
+use serde_json::Value;
+use tauri::{AppHandle, Emitter};
+use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::process::Command;
+
+use crate::models::{
+    AudioCategory, BinaryProgressEvent, BinaryStatus, DownloadProgressEvent, MyInstantsResult,
+    YouTubeDownloadRequest, YouTubeSearchResult,
+};
+use crate::storage;
+
+const YT_DLP_URL: &str = "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe";
+const FFMPEG_URLS: [&str; 2] = [
+    "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip",
+    "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip",
+];
+
+#[cfg(target_os = "windows")]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+fn http_client() -> Result<Client, String> {
+    Client::builder()
+        .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
+        .connect_timeout(Duration::from_secs(15))
+        .build()
+        .map_err(|e| format!("Falha ao inicializar cliente HTTP: {}", e))
+}
+
+/// Checks `%APPDATA%\OpenSound\bin\` and system `PATH` for `yt-dlp.exe` and `ffmpeg.exe`.
+pub fn check_binaries() -> Result<BinaryStatus, String> {
+    let bin_dir = storage::bin_dir()?;
+    let yt_dlp_path = resolve_binary_path(&bin_dir, "yt-dlp.exe");
+    let ffmpeg_path = resolve_binary_path(&bin_dir, "ffmpeg.exe");
+
+    Ok(BinaryStatus {
+        yt_dlp_installed: yt_dlp_path.is_some(),
+        yt_dlp_path: yt_dlp_path.map(|p| p.to_string_lossy().to_string()),
+        ffmpeg_installed: ffmpeg_path.is_some(),
+        ffmpeg_path: ffmpeg_path.map(|p| p.to_string_lossy().to_string()),
+        bin_dir: bin_dir.to_string_lossy().to_string(),
+    })
+}
+
+fn resolve_binary_path(bin_dir: &Path, exe_name: &str) -> Option<PathBuf> {
+    let local = bin_dir.join(exe_name);
+    if local.is_file() {
+        return Some(local);
+    }
+
+    if let Some(path_var) = env::var_os("PATH") {
+        for dir in env::split_paths(&path_var) {
+            let candidate = dir.join(exe_name);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+
+    None
+}
+
+/// Downloads missing official Windows builds of `yt-dlp.exe` and `ffmpeg.exe`
+/// straight into `%APPDATA%\OpenSound\bin\` while emitting real-time progress events.
+pub async fn install_missing_binaries(app: &AppHandle) -> Result<BinaryStatus, String> {
+    let status = check_binaries()?;
+    let bin_dir = storage::bin_dir()?;
+    let client = http_client()?;
+
+    if !status.yt_dlp_installed {
+        let dest = bin_dir.join("yt-dlp.exe");
+        emit_bin_progress(
+            app,
+            "yt-dlp",
+            "downloading",
+            0.0,
+            "Baixando yt-dlp.exe oficial...",
+        );
+        download_file_with_progress(&client, YT_DLP_URL, &dest, |pct| {
+            emit_bin_progress(
+                app,
+                "yt-dlp",
+                "downloading",
+                pct,
+                &format!("Baixando yt-dlp.exe ({:.0}%)...", pct),
+            );
+        })
+        .await?;
+        emit_bin_progress(app, "yt-dlp", "done", 100.0, "yt-dlp.exe instalado.");
+    }
+
+    if !status.ffmpeg_installed {
+        let zip_path = bin_dir.join("ffmpeg-download.tmp.zip");
+        emit_bin_progress(
+            app,
+            "ffmpeg",
+            "downloading",
+            0.0,
+            "Baixando FFmpeg oficial para Windows...",
+        );
+
+        let mut last_err = String::new();
+        let mut downloaded = false;
+        for url in FFMPEG_URLS {
+            match download_file_with_progress(&client, url, &zip_path, |pct| {
+                emit_bin_progress(
+                    app,
+                    "ffmpeg",
+                    "downloading",
+                    pct * 0.85,
+                    &format!("Baixando FFmpeg ({:.0}%)...", pct),
+                );
+            })
+            .await
+            {
+                Ok(()) => {
+                    downloaded = true;
+                    break;
+                }
+                Err(err) => {
+                    last_err = err;
+                }
+            }
+        }
+
+        if !downloaded {
+            let _ = fs::remove_file(&zip_path);
+            return Err(format!("Falha ao baixar FFmpeg: {}", last_err));
+        }
+
+        emit_bin_progress(
+            app,
+            "ffmpeg",
+            "extracting",
+            90.0,
+            "Extraindo ffmpeg.exe...",
+        );
+
+        let zip_for_extract = zip_path.clone();
+        let bin_dir_for_extract = bin_dir.clone();
+        let extract_result = tokio::task::spawn_blocking(move || {
+            extract_ffmpeg_from_zip(&zip_for_extract, &bin_dir_for_extract)
+        })
+        .await
+        .map_err(|e| format!("Falha na tarefa de extração do FFmpeg: {}", e))?;
+
+        let _ = fs::remove_file(&zip_path);
+        extract_result?;
+
+        emit_bin_progress(app, "ffmpeg", "done", 100.0, "ffmpeg.exe instalado.");
+    }
+
+    check_binaries()
+}
+
+async fn download_file_with_progress<F>(
+    client: &Client,
+    url: &str,
+    dest: &Path,
+    mut on_progress: F,
+) -> Result<(), String>
+where
+    F: FnMut(f32),
+{
+    let response = client
+        .get(url)
+        .send()
+        .await
+        .map_err(|e| format!("Erro de rede ao baixar '{}': {}", url, e))?;
+
+    if !response.status().is_success() {
+        return Err(format!(
+            "Servidor retornou status {} ao baixar '{}'",
+            response.status(),
+            url
+        ));
+    }
+
+    let total_size = response.content_length().unwrap_or(0);
+    let tmp_dest = dest.with_extension("part");
+    let mut file = File::create(&tmp_dest)
+        .map_err(|e| format!("Falha ao criar arquivo temporário '{}': {}", tmp_dest.display(), e))?;
+
+    let mut downloaded: u64 = 0;
+    let mut last_reported_pct: f32 = -5.0;
+    let mut stream = response.bytes_stream();
+
+    while let Some(chunk_res) = stream.next().await {
+        let chunk = chunk_res.map_err(|e| format!("Erro durante stream de download: {}", e))?;
+        file.write_all(&chunk)
+            .map_err(|e| format!("Erro ao gravar arquivo baixado: {}", e))?;
+        downloaded += chunk.len() as u64;
+
+        if total_size > 0 {
+            let pct = ((downloaded as f64 / total_size as f64) * 100.0).min(100.0) as f32;
+            if pct - last_reported_pct >= 1.5 || pct >= 100.0 {
+                last_reported_pct = pct;
+                on_progress(pct);
+            }
+        }
+    }
+
+    file.flush()
+        .map_err(|e| format!("Falha ao finalizar gravação de arquivo: {}", e))?;
+    drop(file);
+
+    if dest.exists() {
+        let _ = fs::remove_file(dest);
+    }
+    fs::rename(&tmp_dest, dest)
+        .map_err(|e| format!("Falha ao salvar binário em '{}': {}", dest.display(), e))?;
+    Ok(())
+}
+
+fn extract_ffmpeg_from_zip(zip_path: &Path, bin_dir: &Path) -> Result<(), String> {
+    let file = File::open(zip_path)
+        .map_err(|e| format!("Falha ao abrir arquivo zip do FFmpeg: {}", e))?;
+    let mut archive = zip::ZipArchive::new(file)
+        .map_err(|e| format!("Arquivo zip do FFmpeg inválido: {}", e))?;
+
+    let mut found_ffmpeg = false;
+
+    for i in 0..archive.len() {
+        let mut entry = archive
+            .by_index(i)
+            .map_err(|e| format!("Erro ao ler entrada do zip: {}", e))?;
+        let name = entry.name().replace('\\', "/");
+
+        if name.ends_with("/ffmpeg.exe") || name.eq_ignore_ascii_case("ffmpeg.exe") {
+            let out_path = bin_dir.join("ffmpeg.exe");
+            let mut out_file = File::create(&out_path)
+                .map_err(|e| format!("Falha ao criar ffmpeg.exe: {}", e))?;
+            io::copy(&mut entry, &mut out_file)
+                .map_err(|e| format!("Falha ao extrair ffmpeg.exe: {}", e))?;
+            found_ffmpeg = true;
+            break;
+        }
+    }
+
+    if !found_ffmpeg {
+        return Err("Executável ffmpeg.exe não encontrado dentro do pacote baixado.".to_string());
+    }
+
+    Ok(())
+}
+
+fn emit_bin_progress(app: &AppHandle, tool: &str, stage: &str, percent: f32, message: &str) {
+    let _ = app.emit(
+        "binaries:progress",
+        BinaryProgressEvent {
+            tool: tool.to_string(),
+            stage: stage.to_string(),
+            percent,
+            message: message.to_string(),
+        },
+    );
+}
+
+/// Runs `yt-dlp ytsearch10:"<query>" --dump-json --flat-playlist` and parses metadata.
+pub async fn search_youtube(query: &str) -> Result<Vec<YouTubeSearchResult>, String> {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let status = check_binaries()?;
+    let yt_dlp = status
+        .yt_dlp_path
+        .ok_or_else(|| "yt-dlp.exe não encontrado. Instale os binários primeiro.".to_string())?;
+
+    let search_arg = format!("ytsearch10:{}", trimmed);
+    let mut cmd = Command::new(yt_dlp);
+    cmd.args([
+        &search_arg,
+        "--dump-json",
+        "--flat-playlist",
+        "--no-warnings",
+        "--encoding",
+        "utf-8",
+    ])
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped());
+
+    #[cfg(target_os = "windows")]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+
+    let output = cmd
+        .output()
+        .await
+        .map_err(|e| format!("Falha ao executar yt-dlp: {}", e))?;
+
+    if !output.status.success() && output.stdout.is_empty() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!("yt-dlp retornou erro: {}", stderr.trim()));
+    }
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let mut results = Vec::new();
+
+    for line in stdout.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let Ok(json) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+
+        let id = json
+            .get("id")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .to_string();
+        if id.is_empty() {
+            continue;
+        }
+
+        let title = json
+            .get("title")
+            .and_then(|v| v.as_str())
+            .unwrap_or("Sem título")
+            .to_string();
+        let channel = json
+            .get("channel")
+            .or_else(|| json.get("uploader"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("YouTube")
+            .to_string();
+        let duration_seconds = json.get("duration").and_then(|v| v.as_f64());
+        let duration_text = json
+            .get("duration_string")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| format_duration_opt(duration_seconds));
+
+        let thumbnail = json
+            .get("thumbnails")
+            .and_then(|v| v.as_array())
+            .and_then(|arr| arr.last())
+            .and_then(|t| t.get("url"))
+            .and_then(|u| u.as_str())
+            .map(|s| s.to_string())
+            .or_else(|| {
+                json.get("thumbnail")
+                    .and_then(|u| u.as_str())
+                    .map(|s| s.to_string())
+            })
+            .or_else(|| Some(format!("https://i.ytimg.com/vi/{}/hqdefault.jpg", id)));
+
+        let url = json
+            .get("url")
+            .and_then(|v| v.as_str())
+            .filter(|u| u.starts_with("http"))
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| format!("https://www.youtube.com/watch?v={}", id));
+
+        results.push(YouTubeSearchResult {
+            id,
+            title,
+            channel,
+            duration_seconds,
+            duration_text,
+            thumbnail,
+            url,
+        });
+    }
+
+    Ok(results)
+}
+
+/// Downloads audio from YouTube as `.mp3` into `/efeitos` or `/sons` with optional trim
+/// (`--download-sections "*MM:SS-MM:SS"`) and live progress events.
+pub async fn download_youtube_audio(
+    app: &AppHandle,
+    library_dir: &Path,
+    request: YouTubeDownloadRequest,
+) -> Result<String, String> {
+    let status = check_binaries()?;
+    let yt_dlp = status
+        .yt_dlp_path
+        .ok_or_else(|| "yt-dlp.exe não encontrado. Instale os binários primeiro.".to_string())?;
+    let ffmpeg = status
+        .ffmpeg_path
+        .ok_or_else(|| "ffmpeg.exe não encontrado. Instale os binários primeiro.".to_string())?;
+
+    storage::ensure_library_subfolders(library_dir)?;
+    let target_dir = library_dir.join(request.category.folder_name());
+
+    let sanitized_stem = storage::sanitize_filename_stem(&request.file_name);
+    let unique_mp3_path =
+        storage::resolve_unique_file_path(&target_dir, &format!("{}.mp3", sanitized_stem));
+    let final_stem = unique_mp3_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or(&sanitized_stem)
+        .to_string();
+    let output_template = target_dir
+        .join(format!("{}.%(ext)s", final_stem))
+        .to_string_lossy()
+        .to_string();
+
+    let ffmpeg_dir = Path::new(&ffmpeg)
+        .parent()
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_else(|| ffmpeg.clone());
+
+    let mut args: Vec<String> = vec![
+        "-x".to_string(),
+        "--audio-format".to_string(),
+        "mp3".to_string(),
+        "--audio-quality".to_string(),
+        "0".to_string(),
+        "--no-playlist".to_string(),
+        "--newline".to_string(),
+        "--progress".to_string(),
+        "--ffmpeg-location".to_string(),
+        ffmpeg_dir,
+        "-o".to_string(),
+        output_template,
+    ];
+
+    let start = request
+        .start_time
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let end = request
+        .end_time
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    if start.is_some() || end.is_some() {
+        let start_val = start.unwrap_or("00:00");
+        let end_val = end.unwrap_or("inf");
+        validate_trim_timestamp(start_val)?;
+        if end_val != "inf" {
+            validate_trim_timestamp(end_val)?;
+        }
+        args.push("--download-sections".to_string());
+        args.push(format!("*{}-{}", start_val, end_val));
+        args.push("--force-keyframes-at-cuts".to_string());
+    }
+
+    args.push(request.url.clone());
+
+    emit_download_progress(
+        app,
+        "youtube",
+        5.0,
+        "Iniciando download via yt-dlp...",
+        false,
+        None,
+    );
+
+    let mut cmd = Command::new(yt_dlp);
+    cmd.args(&args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    #[cfg(target_os = "windows")]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("Falha ao iniciar yt-dlp: {}", e))?;
+
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "Não foi possível capturar saída do yt-dlp".to_string())?;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| "Não foi possível capturar erros do yt-dlp".to_string())?;
+
+    let app_for_out = app.clone();
+    let stdout_task = tokio::spawn(async move {
+        let mut reader = BufReader::new(stdout).lines();
+        while let Ok(Some(line)) = reader.next_line().await {
+            if let Some(pct) = parse_ytdlp_percent(&line) {
+                emit_download_progress(
+                    &app_for_out,
+                    "youtube",
+                    (pct * 0.85).clamp(5.0, 88.0),
+                    &format!("Baixando áudio ({:.1}%)...", pct),
+                    false,
+                    None,
+                );
+            } else if line.contains("[ExtractAudio]") || line.contains("Destination:") {
+                emit_download_progress(
+                    &app_for_out,
+                    "youtube",
+                    92.0,
+                    "Convertendo para MP3 com FFmpeg...",
+                    false,
+                    None,
+                );
+            }
+        }
+    });
+
+    let stderr_task = tokio::spawn(async move {
+        let mut reader = BufReader::new(stderr).lines();
+        let mut errors = Vec::new();
+        while let Ok(Some(line)) = reader.next_line().await {
+            if !line.trim().is_empty() {
+                errors.push(line);
+            }
+        }
+        errors
+    });
+
+    let exit = child
+        .wait()
+        .await
+        .map_err(|e| format!("Erro aguardando término do yt-dlp: {}", e))?;
+
+    let _ = stdout_task.await;
+    let stderr_lines = stderr_task.await.unwrap_or_default();
+
+    if !exit.success() {
+        let err_msg = stderr_lines
+            .into_iter()
+            .rev()
+            .find(|l| l.contains("ERROR:"))
+            .unwrap_or_else(|| "Falha ao baixar áudio do YouTube.".to_string());
+        emit_download_progress(app, "youtube", 0.0, &err_msg, true, Some(err_msg.clone()));
+        return Err(err_msg);
+    }
+
+    emit_download_progress(
+        app,
+        "youtube",
+        100.0,
+        "Download concluído e salvo na biblioteca!",
+        true,
+        None,
+    );
+
+    Ok(storage::build_relative_path(
+        request.category,
+        &format!("{}.mp3", final_stem),
+    ))
+}
+
+fn validate_trim_timestamp(ts: &str) -> Result<(), String> {
+    let valid = ts
+        .split(':')
+        .all(|part| !part.is_empty() && part.chars().all(|c| c.is_ascii_digit() || c == '.'));
+    if !valid || ts.split(':').count() > 3 {
+        return Err(format!(
+            "Formato de tempo inválido '{}'. Use MM:SS ou HH:MM:SS.",
+            ts
+        ));
+    }
+    Ok(())
+}
+
+fn parse_ytdlp_percent(line: &str) -> Option<f32> {
+    if !line.contains("[download]") || !line.contains('%') {
+        return None;
+    }
+    for token in line.split_whitespace() {
+        if let Some(num_str) = token.strip_suffix('%') {
+            if let Ok(val) = num_str.parse::<f32>() {
+                return Some(val.clamp(0.0, 100.0));
+            }
+        }
+    }
+    None
+}
+
+/// Scrapes `https://www.myinstants.com/pt/search/?name=<query>` using `reqwest` + `scraper`.
+pub async fn search_myinstants(query: &str) -> Result<Vec<MyInstantsResult>, String> {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let client = http_client()?;
+    let encoded = urlencoding::encode(trimmed);
+    let url = format!("https://www.myinstants.com/pt/search/?name={}", encoded);
+
+    let response = client
+        .get(&url)
+        .header("Accept-Language", "pt-BR,pt;q=0.9,en;q=0.8")
+        .send()
+        .await
+        .map_err(|e| format!("Falha ao consultar MyInstants: {}", e))?;
+
+    if !response.status().is_success() {
+        return Err(format!(
+            "MyInstants respondeu com status HTTP {}",
+            response.status()
+        ));
+    }
+
+    let html_body = response
+        .text()
+        .await
+        .map_err(|e| format!("Falha ao ler resposta do MyInstants: {}", e))?;
+
+    Ok(parse_myinstants_html(&html_body))
+}
+
+fn parse_myinstants_html(html: &str) -> Vec<MyInstantsResult> {
+    let document = Html::parse_document(html);
+    let card_sel = Selector::parse("div.instant").expect("valid selector");
+    let button_sel = Selector::parse("button.small-button").expect("valid selector");
+    let link_sel = Selector::parse("a.instant-link").expect("valid selector");
+    let color_sel = Selector::parse("div.small-button-background").expect("valid selector");
+
+    let mut results = Vec::new();
+
+    for card in document.select(&card_sel) {
+        let Some(button) = card.select(&button_sel).next() else {
+            continue;
+        };
+        let Some(onclick) = button.value().attr("onclick") else {
+            continue;
+        };
+        let Some(raw_mp3_path) = extract_mp3_from_onclick(onclick) else {
+            continue;
+        };
+
+        let mp3_url = if raw_mp3_path.starts_with("http://") || raw_mp3_path.starts_with("https://")
+        {
+            raw_mp3_path
+        } else if raw_mp3_path.starts_with('/') {
+            format!("https://www.myinstants.com{}", raw_mp3_path)
+        } else {
+            format!("https://www.myinstants.com/{}", raw_mp3_path)
+        };
+
+        let title = card
+            .select(&link_sel)
+            .next()
+            .map(|a| a.text().collect::<Vec<_>>().join(" ").trim().to_string())
+            .filter(|s| !s.is_empty())
+            .or_else(|| button.value().attr("title").map(|s| s.trim().to_string()))
+            .unwrap_or_else(|| "Som MyInstants".to_string());
+
+        let color = card
+            .select(&color_sel)
+            .next()
+            .and_then(|el| el.value().attr("style"))
+            .and_then(extract_css_color)
+            .unwrap_or_else(|| "#6366f1".to_string());
+
+        results.push(MyInstantsResult {
+            title,
+            color,
+            mp3_url,
+        });
+    }
+
+    results
+}
+
+fn extract_mp3_from_onclick(onclick: &str) -> Option<String> {
+    // Matches patterns like: play('/media/sounds/vine-boom.mp3', 'loader-...', 'vine-boom')
+    for quote in ['\'', '"'] {
+        let mut rest = onclick;
+        while let Some(start) = rest.find(quote) {
+            let after_start = &rest[start + 1..];
+            if let Some(end) = after_start.find(quote) {
+                let candidate = &after_start[..end];
+                if candidate.contains(".mp3") || candidate.starts_with("/media/sounds/") {
+                    return Some(candidate.to_string());
+                }
+                rest = &after_start[end + 1..];
+            } else {
+                break;
+            }
+        }
+    }
+    None
+}
+
+fn extract_css_color(style: &str) -> Option<String> {
+    for decl in style.split(';') {
+        let mut parts = decl.splitn(2, ':');
+        let prop = parts.next()?.trim().to_ascii_lowercase();
+        let val = parts.next()?.trim();
+        if prop == "background-color" || prop == "background" {
+            if let Some(hex_start) = val.find('#') {
+                let hex: String = val[hex_start..]
+                    .chars()
+                    .take_while(|c| *c == '#' || c.is_ascii_hexdigit())
+                    .collect();
+                if hex.len() == 4 || hex.len() == 7 {
+                    return Some(hex);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Fetches a remote audio URL into RAM (streaming via `reqwest`) for zero-disk preview.
+pub async fn fetch_remote_audio_bytes(url: &str) -> Result<Vec<u8>, String> {
+    let client = http_client()?;
+    let response = client
+        .get(url)
+        .send()
+        .await
+        .map_err(|e| format!("Erro ao baixar preview remoto: {}", e))?;
+
+    if !response.status().is_success() {
+        return Err(format!(
+            "Não foi possível carregar preview remoto (HTTP {})",
+            response.status()
+        ));
+    }
+
+    let mut buffer = Vec::new();
+    let mut stream = response.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        let bytes = chunk.map_err(|e| format!("Erro durante stream de preview: {}", e))?;
+        buffer.extend_from_slice(&bytes);
+        // Protect RAM from unexpectedly huge remote files during preview (25 MB cap)
+        if buffer.len() > 25 * 1024 * 1024 {
+            return Err("Arquivo remoto excede limite de preview (25 MB)".to_string());
+        }
+    }
+    Ok(buffer)
+}
+
+/// Downloads a MyInstants `.mp3` directly into `<library_dir>/{efeitos|sons}`.
+pub async fn download_myinstants_sound(
+    app: &AppHandle,
+    library_dir: &Path,
+    title: &str,
+    mp3_url: &str,
+    category: AudioCategory,
+) -> Result<String, String> {
+    storage::ensure_library_subfolders(library_dir)?;
+    let target_dir = library_dir.join(category.folder_name());
+
+    let stem = storage::sanitize_filename_stem(title);
+    let dest_path = storage::resolve_unique_file_path(&target_dir, &format!("{}.mp3", stem));
+    let client = http_client()?;
+
+    emit_download_progress(
+        app,
+        "myinstants",
+        10.0,
+        &format!("Baixando '{}'...", title),
+        false,
+        None,
+    );
+
+    download_file_with_progress(&client, mp3_url, &dest_path, |pct| {
+        emit_download_progress(
+            app,
+            "myinstants",
+            pct,
+            &format!("Baixando '{}' ({:.0}%)...", title, pct),
+            false,
+            None,
+        );
+    })
+    .await?;
+
+    emit_download_progress(
+        app,
+        "myinstants",
+        100.0,
+        "Som salvo na biblioteca!",
+        true,
+        None,
+    );
+
+    let file_name = dest_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("sound.mp3");
+    Ok(storage::build_relative_path(category, file_name))
+}
+
+/// Copies user-selected local audio files (`.mp3`, `.wav`, `.ogg`, `.flac`) into `/efeitos` or `/sons`.
+pub fn import_local_audio_files(
+    library_dir: &Path,
+    source_paths: Vec<String>,
+    category: AudioCategory,
+) -> Result<usize, String> {
+    storage::ensure_library_subfolders(library_dir)?;
+    let target_dir = library_dir.join(category.folder_name());
+    let mut imported = 0usize;
+
+    for raw_path in source_paths {
+        let src = PathBuf::from(&raw_path);
+        if !src.is_file() || !storage::is_supported_audio_file(&src) {
+            continue;
+        }
+        let Some(file_name) = src.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let dst = storage::resolve_unique_file_path(&target_dir, file_name);
+        fs::copy(&src, &dst).map_err(|e| {
+            format!(
+                "Falha ao importar '{}' para '{}': {}",
+                src.display(),
+                dst.display(),
+                e
+            )
+        })?;
+        imported += 1;
+    }
+
+    Ok(imported)
+}
+
+fn emit_download_progress(
+    app: &AppHandle,
+    source: &str,
+    percent: f32,
+    status: &str,
+    done: bool,
+    error: Option<String>,
+) {
+    let _ = app.emit(
+        "download:progress",
+        DownloadProgressEvent {
+            source: source.to_string(),
+            percent,
+            status: status.to_string(),
+            done,
+            error,
+        },
+    );
+}
+
+fn format_duration_opt(secs: Option<f64>) -> String {
+    let Some(total) = secs else {
+        return "--:--".to_string();
+    };
+    let s = total.round() as u64;
+    let hours = s / 3600;
+    let mins = (s % 3600) / 60;
+    let rem = s % 60;
+    if hours > 0 {
+        format!("{}:{:02}:{:02}", hours, mins, rem)
+    } else {
+        format!("{:02}:{:02}", mins, rem)
+    }
+}
