@@ -609,6 +609,12 @@ mod win_apo {
         } else {
             let detail = status_msg
                 .filter(|s| !s.trim().is_empty())
+                .map(|s| {
+                    s.trim()
+                        .strip_prefix("Erro no motor de áudio: ")
+                        .unwrap_or(s.trim())
+                        .to_string()
+                })
                 .unwrap_or_else(|| format!("Código de erro do instalador APO: {exit_code}"));
             Err(AppError::Audio(detail))
         }

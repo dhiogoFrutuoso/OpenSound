@@ -285,7 +285,8 @@ HRESULT write_reg_dword(HKEY root, const wchar_t* subkey, const wchar_t* value_n
 // COpenSoundAPO Implementation
 // =============================================================================
 
-COpenSoundAPO::COpenSoundAPO() {
+COpenSoundAPO::COpenSoundAPO(IUnknown* pUnkOuter)
+    : m_outer_unknown(pUnkOuter ? pUnkOuter : static_cast<IUnknown*>(&m_inner_unknown)) {
     g_dll_ref_count.fetch_add(1, std::memory_order_relaxed);
 }
 
@@ -294,13 +295,19 @@ COpenSoundAPO::~COpenSoundAPO() {
     g_dll_ref_count.fetch_sub(1, std::memory_order_relaxed);
 }
 
-HRESULT STDMETHODCALLTYPE COpenSoundAPO::QueryInterface(REFIID riid, void** ppvObject) {
+HRESULT STDMETHODCALLTYPE COpenSoundAPO::NonDelegatingQueryInterface(REFIID riid, void** ppvObject) {
     if (!ppvObject) {
         return E_POINTER;
     }
     *ppvObject = nullptr;
 
-    if (IsEqualIID(riid, IID_IUnknown) || IsEqualIID(riid, IID_IAudioProcessingObject)) {
+    if (IsEqualIID(riid, IID_IUnknown)) {
+        *ppvObject = static_cast<IUnknown*>(&m_inner_unknown);
+        NonDelegatingAddRef();
+        return S_OK;
+    }
+
+    if (IsEqualIID(riid, IID_IAudioProcessingObject)) {
         *ppvObject = static_cast<IAudioProcessingObject*>(this);
     } else if (IsEqualIID(riid, IID_IAudioProcessingObjectRT)) {
         *ppvObject = static_cast<IAudioProcessingObjectRT*>(this);
@@ -314,20 +321,33 @@ HRESULT STDMETHODCALLTYPE COpenSoundAPO::QueryInterface(REFIID riid, void** ppvO
         return E_NOINTERFACE;
     }
 
+    // Per COM aggregation spec, all non-IUnknown interfaces delegate AddRef to the outer IUnknown
     AddRef();
     return S_OK;
 }
 
-ULONG STDMETHODCALLTYPE COpenSoundAPO::AddRef() {
+ULONG STDMETHODCALLTYPE COpenSoundAPO::NonDelegatingAddRef() {
     return m_ref_count.fetch_add(1, std::memory_order_relaxed) + 1;
 }
 
-ULONG STDMETHODCALLTYPE COpenSoundAPO::Release() {
+ULONG STDMETHODCALLTYPE COpenSoundAPO::NonDelegatingRelease() {
     const ULONG count = m_ref_count.fetch_sub(1, std::memory_order_acq_rel) - 1;
     if (count == 0) {
         delete this;
     }
     return count;
+}
+
+HRESULT STDMETHODCALLTYPE COpenSoundAPO::QueryInterface(REFIID riid, void** ppvObject) {
+    return m_outer_unknown->QueryInterface(riid, ppvObject);
+}
+
+ULONG STDMETHODCALLTYPE COpenSoundAPO::AddRef() {
+    return m_outer_unknown->AddRef();
+}
+
+ULONG STDMETHODCALLTYPE COpenSoundAPO::Release() {
+    return m_outer_unknown->Release();
 }
 
 HRESULT STDMETHODCALLTYPE COpenSoundAPO::Reset() {
@@ -963,16 +983,17 @@ HRESULT STDMETHODCALLTYPE COpenSoundAPOClassFactory::CreateInstance(
         return E_POINTER;
     }
     *ppvObject = nullptr;
-    if (pUnkOuter != nullptr) {
+    // Standard COM aggregation rule: aggregated creation MUST request IID_IUnknown
+    if (pUnkOuter != nullptr && !IsEqualIID(riid, IID_IUnknown)) {
         return CLASS_E_NOAGGREGATION;
     }
 
-    auto* instance = new (std::nothrow) COpenSoundAPO();
+    auto* instance = new (std::nothrow) COpenSoundAPO(pUnkOuter);
     if (!instance) {
         return E_OUTOFMEMORY;
     }
-    const HRESULT hr = instance->QueryInterface(riid, ppvObject);
-    instance->Release();
+    const HRESULT hr = instance->NonDelegatingQueryInterface(riid, ppvObject);
+    instance->NonDelegatingRelease();
     return hr;
 }
 

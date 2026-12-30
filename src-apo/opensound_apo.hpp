@@ -16,13 +16,18 @@ class COpenSoundAPO final
       public IAudioProcessingObjectConfiguration,
       public IAudioSystemEffects2 {
 public:
-    COpenSoundAPO();
+    explicit COpenSoundAPO(IUnknown* pUnkOuter = nullptr);
     ~COpenSoundAPO();
 
     COpenSoundAPO(const COpenSoundAPO&) = delete;
     COpenSoundAPO& operator=(const COpenSoundAPO&) = delete;
 
-    // IUnknown
+    // Non-delegating IUnknown (required by audiodg.exe COM aggregation)
+    HRESULT STDMETHODCALLTYPE NonDelegatingQueryInterface(REFIID riid, void** ppvObject);
+    ULONG STDMETHODCALLTYPE NonDelegatingAddRef();
+    ULONG STDMETHODCALLTYPE NonDelegatingRelease();
+
+    // Delegating IUnknown (delegates to m_outer_unknown when aggregated)
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppvObject) override;
     ULONG STDMETHODCALLTYPE AddRef() override;
     ULONG STDMETHODCALLTYPE Release() override;
@@ -83,6 +88,22 @@ private:
         float& out_l,
         float& out_r) noexcept;
 
+    struct InnerUnknown final : public IUnknown {
+        COpenSoundAPO* parent;
+        explicit InnerUnknown(COpenSoundAPO* p) noexcept : parent(p) {}
+        HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppvObject) override {
+            return parent->NonDelegatingQueryInterface(riid, ppvObject);
+        }
+        ULONG STDMETHODCALLTYPE AddRef() override {
+            return parent->NonDelegatingAddRef();
+        }
+        ULONG STDMETHODCALLTYPE Release() override {
+            return parent->NonDelegatingRelease();
+        }
+    };
+
+    InnerUnknown m_inner_unknown{this};
+    IUnknown* m_outer_unknown{nullptr};
     std::atomic<ULONG> m_ref_count{1};
     bool m_initialized{false};
     bool m_locked{false};
