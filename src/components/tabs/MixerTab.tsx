@@ -171,19 +171,21 @@ export const MixerTab: React.FC = () => {
         />
       )}
 
-      {/* Main Horizontal Mixing Console Bay */}
-      <div className="flex-1 min-h-0 overflow-x-auto overflow-y-auto px-3 py-2.5">
-        <div className="flex items-stretch gap-3 min-w-max h-full">
-          {/* Input Strips Bank */}
-          <div className="flex flex-col gap-1.5">
-            <div className="flex items-center justify-between px-1 text-[9.5px] font-mono uppercase tracking-[0.08em] text-ink-muted">
-              <span>
-                ENTRADAS · HARDWARE (1–3) · PROCESS LOOPBACK (APPS) · INTERNO
-              </span>
-              <span>CLIQUE NO CANAL PARA AJUSTAR DSP</span>
-            </div>
+      {/* Main Horizontal Mixing Console Bay (Inputs scrollable if expanded | Masters pinned on right) */}
+      <div className="flex-1 min-h-0 flex items-stretch gap-2.5 px-3 py-2 overflow-y-auto overflow-x-hidden">
+        {/* Input Strips Bank */}
+        <div className="flex-1 min-w-0 flex flex-col gap-1.5">
+          <div className="flex items-center justify-between px-0.5 text-[9.5px] font-mono uppercase tracking-[0.06em] text-ink-muted">
+            <span className="truncate">
+              ENTRADAS · HARDWARE (1–3) · APPS (LOOPBACK) · INTERNO
+            </span>
+            <span className="hidden xl:inline shrink-0">
+              CLIQUE NO CANAL PARA AJUSTAR DSP
+            </span>
+          </div>
 
-            <div className="flex items-stretch gap-2 flex-1">
+          <div className="flex-1 min-h-0 overflow-x-auto pb-0.5">
+            <div className="flex items-stretch gap-1.5 h-full w-full min-w-max">
               {mixer.strips.map((strip) => (
                 <MixerChannelStrip
                   key={strip.id}
@@ -213,36 +215,34 @@ export const MixerTab: React.FC = () => {
               ))}
             </div>
           </div>
+        </div>
 
-          {/* Machined Console Divider */}
-          <div className="w-px bg-chassis-600 my-4 shrink-0" />
+        {/* Machined Console Divider */}
+        <div className="w-px bg-chassis-600 my-4 shrink-0" />
 
-          {/* Master Output Buses Bank (A1–A3 Physical | B1–B2 Virtual) */}
-          <div className="flex flex-col gap-1.5">
-            <div className="flex items-center justify-between px-1 text-[9.5px] font-mono uppercase tracking-[0.08em]">
-              <span className="text-signal-blue">SAÍDAS FÍSICAS (A1–A3)</span>
-              <span className="text-signal-amber">
-                SAÍDAS VIRTUAIS (B1–B2)
-              </span>
-            </div>
+        {/* Master Output Buses Bank (A1–A3 Physical | B1–B2 Virtual) — Always visible on right */}
+        <div className="shrink-0 flex flex-col gap-1.5">
+          <div className="flex items-center justify-between px-0.5 text-[9.5px] font-mono uppercase tracking-[0.06em]">
+            <span className="text-signal-blue">FÍSICAS (A1–A3)</span>
+            <span className="text-signal-amber">VIRTUAIS (B1–B2)</span>
+          </div>
 
-            <div className="flex items-stretch gap-2 flex-1">
-              {mixer.masters.map((master) => (
-                <MasterBusStrip
-                  key={master.id}
-                  master={master}
-                  renderDevices={renderDevices}
-                  isSelected={
-                    selected.kind === "master" && selected.id === master.id
-                  }
-                  onSelect={() => setSelected({ kind: "master", id: master.id })}
-                  onSelectDevice={(devId) =>
-                    void setMasterBusDevice(master.id, devId)
-                  }
-                  onUpdate={updateMasterParams}
-                />
-              ))}
-            </div>
+          <div className="flex items-stretch gap-1.5 flex-1">
+            {mixer.masters.map((master) => (
+              <MasterBusStrip
+                key={master.id}
+                master={master}
+                renderDevices={renderDevices}
+                isSelected={
+                  selected.kind === "master" && selected.id === master.id
+                }
+                onSelect={() => setSelected({ kind: "master", id: master.id })}
+                onSelectDevice={(devId) =>
+                  void setMasterBusDevice(master.id, devId)
+                }
+                onUpdate={updateMasterParams}
+              />
+            ))}
           </div>
         </div>
       </div>

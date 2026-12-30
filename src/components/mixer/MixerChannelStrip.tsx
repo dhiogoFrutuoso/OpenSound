@@ -119,7 +119,7 @@ export const MixerChannelStrip: React.FC<MixerChannelStripProps> = React.memo(
     return (
       <div
         onClick={onSelect}
-        className={`w-[154px] shrink-0 flex flex-col rounded-[3px] bg-chassis-900 border transition-colors duration-75 ${
+        className={`flex-1 min-w-[112px] max-w-[168px] flex flex-col rounded-[3px] bg-chassis-900 border transition-colors duration-75 ${
           isSelected
             ? "border-signal-amber/70 bg-chassis-850"
             : "border-chassis-700"
@@ -132,9 +132,9 @@ export const MixerChannelStrip: React.FC<MixerChannelStripProps> = React.memo(
         />
 
         {/* Header & Source Picker */}
-        <div className="p-2 border-b border-chassis-700 space-y-1.5">
+        <div className="p-1.5 border-b border-chassis-700 space-y-1">
           <div className="flex items-center justify-between gap-1">
-            <div className="flex items-center gap-1.5 min-w-0">
+            <div className="flex items-center gap-1 min-w-0">
               {strip.kind === "hardware" && (
                 <Mic className="w-3 h-3 text-signal-amber shrink-0" />
               )}
@@ -144,13 +144,13 @@ export const MixerChannelStrip: React.FC<MixerChannelStripProps> = React.memo(
               {strip.kind === "internal" && (
                 <Radio className="w-3 h-3 text-signal-green shrink-0" />
               )}
-              <span className="text-[11px] font-semibold text-ink-primary truncate">
+              <span className="text-[10.5px] font-semibold text-ink-primary truncate">
                 {strip.label}
               </span>
             </div>
 
-            <div className="flex items-center gap-1 shrink-0">
-              <span className="text-[9px] font-mono uppercase px-1 py-px bg-well border border-chassis-700 rounded-[2px] text-ink-muted">
+            <div className="flex items-center gap-0.5 shrink-0">
+              <span className="text-[8.5px] font-mono uppercase px-1 py-px bg-well border border-chassis-700 rounded-[2px] text-ink-muted">
                 {shortTag}
               </span>
               {canRemove && onRemove && (
@@ -163,7 +163,7 @@ export const MixerChannelStrip: React.FC<MixerChannelStripProps> = React.memo(
                   title="Remover strip de aplicativo"
                   className="w-4 h-4 rounded-[2px] flex items-center justify-center text-ink-muted hover:text-signal-red hover:bg-well"
                 >
-                  <X className="w-3 h-3" />
+                  <X className="w-2.5 h-2.5" />
                 </button>
               )}
             </div>
@@ -176,7 +176,7 @@ export const MixerChannelStrip: React.FC<MixerChannelStripProps> = React.memo(
               onClick={(e) => e.stopPropagation()}
               onChange={(e) => handleHardwareChange(e.target.value)}
               aria-label={`Entrada WASAPI para ${strip.label}`}
-              className="w-full h-6 px-1.5 rounded-[2px] bg-well border border-chassis-700 text-[10.5px] text-ink-primary focus:outline-none focus:border-signal-amber truncate cursor-pointer"
+              className="w-full h-6 px-1 rounded-[2px] bg-well border border-chassis-700 text-[10px] text-ink-primary focus:outline-none focus:border-signal-amber truncate cursor-pointer"
             >
               <option value="" className="bg-chassis-900 text-ink-muted">
                 -- Sem entrada --
@@ -198,7 +198,7 @@ export const MixerChannelStrip: React.FC<MixerChannelStripProps> = React.memo(
               onClick={(e) => e.stopPropagation()}
               onChange={(e) => handleAppChange(e.target.value)}
               aria-label={`Aplicativo WASAPI Process Loopback para ${strip.label}`}
-              className="w-full h-6 px-1.5 rounded-[2px] bg-well border border-chassis-700 text-[10.5px] text-ink-primary focus:outline-none focus:border-signal-blue truncate cursor-pointer"
+              className="w-full h-6 px-1 rounded-[2px] bg-well border border-chassis-700 text-[10px] text-ink-primary focus:outline-none focus:border-signal-blue truncate cursor-pointer"
             >
               <option value="" className="bg-chassis-900 text-ink-muted">
                 -- Selecionar App --
@@ -225,16 +225,16 @@ export const MixerChannelStrip: React.FC<MixerChannelStripProps> = React.memo(
           )}
 
           {strip.kind === "internal" && (
-            <div className="h-6 px-1.5 rounded-[2px] bg-well border border-chassis-700/80 flex items-center justify-between text-[9.5px] font-mono text-signal-green">
-              <span>VOICEPAD + DJ</span>
-              <span className="text-ink-muted">48k</span>
+            <div className="h-6 px-1.5 rounded-[2px] bg-well border border-chassis-700/80 flex items-center justify-between text-[9px] font-mono text-signal-green">
+              <span className="truncate">VOICEPAD + DJ</span>
+              <span className="text-ink-muted shrink-0">48k</span>
             </div>
           )}
         </div>
 
         {/* DSP Quick Strip (Gate / Comp / EQ / Inspect) */}
-        <div className="px-2 py-1.5 border-b border-chassis-700 bg-chassis-950/60 flex items-center justify-between gap-1">
-          <div className="flex items-center gap-1">
+        <div className="px-1.5 py-1 border-b border-chassis-700 bg-chassis-950/60 flex items-center justify-between gap-0.5">
+          <div className="flex items-center gap-0.5">
             <button
               type="button"
               onClick={(e) => {
@@ -248,7 +248,7 @@ export const MixerChannelStrip: React.FC<MixerChannelStripProps> = React.memo(
                 );
               }}
               title="Ativar/Desativar Noise Gate"
-              className={`px-1 py-0.5 rounded-[2px] border text-[9px] font-mono font-semibold transition-colors duration-75 ${
+              className={`px-1 py-0.5 rounded-[2px] border text-[8.5px] font-mono font-semibold transition-colors duration-75 ${
                 strip.gate.enabled
                   ? "bg-signal-green/15 border-signal-green/60 text-signal-green"
                   : "bg-well border-chassis-700 text-ink-muted hover:text-ink-secondary"
@@ -272,7 +272,7 @@ export const MixerChannelStrip: React.FC<MixerChannelStripProps> = React.memo(
                 );
               }}
               title="Ativar/Desativar Compressor"
-              className={`px-1 py-0.5 rounded-[2px] border text-[9px] font-mono font-semibold transition-colors duration-75 ${
+              className={`px-1 py-0.5 rounded-[2px] border text-[8.5px] font-mono font-semibold transition-colors duration-75 ${
                 strip.compressor.enabled
                   ? "bg-signal-amber/15 border-signal-amber/60 text-signal-amber"
                   : "bg-well border-chassis-700 text-ink-muted hover:text-ink-secondary"
@@ -293,7 +293,7 @@ export const MixerChannelStrip: React.FC<MixerChannelStripProps> = React.memo(
                 );
               }}
               title="Ativar/Desativar EQ de 3 Bandas"
-              className={`px-1 py-0.5 rounded-[2px] border text-[9px] font-mono font-semibold transition-colors duration-75 ${
+              className={`px-1 py-0.5 rounded-[2px] border text-[8.5px] font-mono font-semibold transition-colors duration-75 ${
                 strip.eq.enabled
                   ? eqModified
                     ? "bg-signal-blue/20 border-signal-blue text-signal-blue"
@@ -312,7 +312,7 @@ export const MixerChannelStrip: React.FC<MixerChannelStripProps> = React.memo(
               onSelect();
             }}
             title="Abrir rack DSP deste canal"
-            className={`flex items-center gap-0.5 px-1.5 py-0.5 rounded-[2px] border text-[9px] font-mono uppercase transition-colors duration-75 ${
+            className={`flex items-center gap-0.5 px-1 py-0.5 rounded-[2px] border text-[8.5px] font-mono uppercase transition-colors duration-75 ${
               isSelected
                 ? "bg-signal-amber text-chassis-950 border-signal-amber font-semibold"
                 : "bg-chassis-800 border-chassis-700 text-ink-secondary hover:text-ink-primary"
@@ -324,12 +324,12 @@ export const MixerChannelStrip: React.FC<MixerChannelStripProps> = React.memo(
         </div>
 
         {/* Routing Matrix (A1 A2 A3 | B1 B2) */}
-        <div className="px-2 py-1.5 border-b border-chassis-700 space-y-1">
-          <div className="flex items-center justify-between text-[8.5px] font-mono uppercase tracking-[0.08em] text-ink-muted">
-            <span>ROTEAMENTO</span>
+        <div className="px-1.5 py-1 border-b border-chassis-700 space-y-1">
+          <div className="flex items-center justify-between text-[8px] font-mono uppercase tracking-[0.06em] text-ink-muted">
+            <span>ROTAS</span>
             <span>OUT</span>
           </div>
-          <div className="grid grid-cols-5 gap-1">
+          <div className="grid grid-cols-5 gap-0.5">
             {ROUTING_BUSES.map((bus) => {
               const active = strip.routing[bus.key];
               const activeStyle = bus.isVirtual
@@ -345,7 +345,7 @@ export const MixerChannelStrip: React.FC<MixerChannelStripProps> = React.memo(
                     toggleBus(bus.key);
                   }}
                   title={`Enviar ${strip.label} para barramento ${bus.label}`}
-                  className={`h-5 rounded-[2px] border text-[9.5px] font-mono tabular-nums transition-colors duration-75 ${
+                  className={`h-5 rounded-[2px] border text-[8.5px] font-mono tabular-nums transition-colors duration-75 ${
                     active
                       ? activeStyle
                       : "bg-well border-chassis-700 text-ink-muted hover:text-ink-secondary hover:border-chassis-600"
@@ -359,10 +359,10 @@ export const MixerChannelStrip: React.FC<MixerChannelStripProps> = React.memo(
         </div>
 
         {/* Fader + Scale + Stereo Canvas VU Meter */}
-        <div className="flex-1 px-2 py-2.5 flex flex-col items-center justify-between gap-2 min-h-[196px]">
-          <div className="flex items-center justify-center gap-2.5 w-full">
+        <div className="flex-1 px-1.5 py-2 flex flex-col items-center justify-between gap-1.5 min-h-[188px]">
+          <div className="flex items-center justify-center gap-1.5 w-full">
             {/* Calibrated dB silkscreen scale */}
-            <div className="h-36 flex flex-col justify-between items-end text-[8.5px] font-mono tabular-nums text-ink-muted select-none leading-none py-0.5">
+            <div className="h-36 flex flex-col justify-between items-end text-[8px] font-mono tabular-nums text-ink-muted select-none leading-none py-0.5">
               <span>+12</span>
               <span className="text-ink-secondary">0</span>
               <span>-12</span>
@@ -400,7 +400,7 @@ export const MixerChannelStrip: React.FC<MixerChannelStripProps> = React.memo(
             <VerticalVuMeter
               channelId={strip.id}
               kind="strip"
-              width={16}
+              width={14}
               height={144}
               segments={24}
             />
@@ -408,7 +408,7 @@ export const MixerChannelStrip: React.FC<MixerChannelStripProps> = React.memo(
 
           {/* Numeric Gain Readout */}
           <div
-            className={`w-full text-center py-0.5 rounded-[2px] bg-well border border-chassis-700 font-mono tabular-nums text-[10.5px] ${
+            className={`w-full text-center py-0.5 rounded-[2px] bg-well border border-chassis-700 font-mono tabular-nums text-[10px] ${
               strip.muted || isSilencedBySolo
                 ? "text-ink-muted"
                 : strip.gainDb > 0.1
@@ -421,7 +421,7 @@ export const MixerChannelStrip: React.FC<MixerChannelStripProps> = React.memo(
         </div>
 
         {/* Bottom Channel Switches: MUTE / SOLO / MONO */}
-        <div className="p-2 pt-0 grid grid-cols-3 gap-1">
+        <div className="p-1.5 pt-0 grid grid-cols-3 gap-0.5">
           <button
             type="button"
             aria-pressed={strip.muted}
@@ -430,7 +430,7 @@ export const MixerChannelStrip: React.FC<MixerChannelStripProps> = React.memo(
               onUpdate({ id: strip.id, muted: !strip.muted }, true);
             }}
             title="Mute (Silenciar canal)"
-            className={`h-6 rounded-[2px] border text-[10px] font-mono font-semibold transition-colors duration-75 ${
+            className={`h-6 rounded-[2px] border text-[9px] font-mono font-semibold transition-colors duration-75 ${
               strip.muted
                 ? "bg-signal-red border-[#ef4444] text-ink-primary"
                 : "bg-chassis-800 border-chassis-700 text-ink-secondary hover:text-ink-primary hover:border-chassis-600"
@@ -447,7 +447,7 @@ export const MixerChannelStrip: React.FC<MixerChannelStripProps> = React.memo(
               onUpdate({ id: strip.id, solo: !strip.solo }, true);
             }}
             title="Solo (Isolar este canal nos barramentos)"
-            className={`h-6 rounded-[2px] border text-[10px] font-mono font-semibold transition-colors duration-75 ${
+            className={`h-6 rounded-[2px] border text-[9px] font-mono font-semibold transition-colors duration-75 ${
               strip.solo
                 ? "bg-signal-yellow border-[#facc15] text-chassis-950"
                 : "bg-chassis-800 border-chassis-700 text-ink-secondary hover:text-ink-primary hover:border-chassis-600"
@@ -464,7 +464,7 @@ export const MixerChannelStrip: React.FC<MixerChannelStripProps> = React.memo(
               onUpdate({ id: strip.id, mono: !strip.mono }, true);
             }}
             title="Mono (Soma (L + R) * 0.5)"
-            className={`h-6 rounded-[2px] border text-[10px] font-mono font-semibold transition-colors duration-75 ${
+            className={`h-6 rounded-[2px] border text-[9px] font-mono font-semibold transition-colors duration-75 ${
               strip.mono
                 ? "bg-signal-blue/20 border-signal-blue text-signal-blue"
                 : "bg-chassis-800 border-chassis-700 text-ink-secondary hover:text-ink-primary hover:border-chassis-600"
