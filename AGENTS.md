@@ -75,6 +75,7 @@ Invoke or adopt the strict discipline of each specialist based on the area being
 - **Typed Rust Errors & Zero Unwraps:** Use `AppError` (`thiserror`) with clear Portuguese error messages. Zero `.unwrap()` / `.expect()` outside `#[cfg(test)]`.
 - **Portable Relative Library:** `library.json` stores relative forward-slash paths (`efeitos/...`, `sons/...`) so relocating the library folder preserves all metadata, gains, hotkeys, and hot cues.
 - **Event & Channel IPC:** Use Tauri v2 `Channel` for download/install progress and push events for playback/metering state. Never use frontend `setInterval` polling for audio state.
+- **Mandatory Release on Every App Change:** Every new change to the OpenSound application MUST bump the version (`package.json`, `src-tauri/Cargo.toml`, `src-tauri/tauri.conf.json`, and UI version labels), build the Windows release artifacts (`npm run tauri build` with WinLibs 64-bit `mingw64\bin` first on `PATH`), commit & push, and publish a new GitHub Release (`gh release create vX.Y.Z`) with the generated installers attached.
 
 ---
 

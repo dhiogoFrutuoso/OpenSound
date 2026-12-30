@@ -7,3 +7,4 @@ See [AGENTS.md](./AGENTS.md) for the complete OpenSound architecture rules, inst
 - **Audio Engine (`src-tauri/src/audio/`):** Lock-free `cpal` callback using `ringbuf` + atomics, zero allocations, 48 kHz f32 stereo, 3–5 ms anti-click ramps, output soft limiter.
 - **Tauri Backend:** Typed `AppError` via `thiserror`, zero `.unwrap()`/`.expect()` outside tests, relative paths in `library.json`, Tauri `Channel` for streaming progress, `CREATE_NO_WINDOW` for Windows subprocesses.
 - **Verification Gate:** Always run `npx tsc --noEmit`, `npm run build`, `cargo check`, `cargo clippy --all-targets -- -D warnings`, and `cargo test` before claiming completion.
+- **Mandatory Release Policy:** Every new change to the app MUST bump the version, build the Windows installers (`npm run tauri build`), commit, push, and publish a new GitHub Release (`gh release create vX.Y.Z`).
