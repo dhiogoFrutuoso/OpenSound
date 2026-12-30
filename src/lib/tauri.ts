@@ -2,16 +2,23 @@ import { Channel, invoke } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
 import type {
   AppConfig,
+  AudioAppSession,
   AudioCategory,
   AudioDeviceInfo,
   BinaryProgressEvent,
   BinaryStatus,
   ChangeLibraryDirResult,
   DownloadProgressEvent,
+  MixerBusId,
+  MixerConfig,
+  MixerDevicesSnapshot,
+  MixerMeterFrame,
   MyInstantsResult,
   PreviewState,
   SoundItem,
+  UpdateMasterParamsPayload,
   UpdateSoundPayload,
+  UpdateStripParamsPayload,
   VoiceStateEvent,
   YouTubeDownloadRequest,
   YouTubeSearchResult,
@@ -98,6 +105,47 @@ export const tauriApi = {
 
   importLocalFiles: (paths: string[], category: AudioCategory) =>
     invoke<SoundItem[]>("import_local_files", { paths, category }),
+
+  // Phase 2: Real-Time Windows Mixer API
+  getMixerState: () => invoke<MixerConfig>("get_mixer_state"),
+  listMixerDevices: () => invoke<MixerDevicesSnapshot>("list_mixer_devices"),
+  listAudioSessions: () => invoke<AudioAppSession[]>("list_audio_sessions"),
+  setStripHardwareDevice: (
+    stripId: string,
+    deviceId: string | null,
+    deviceName: string | null
+  ) =>
+    invoke<MixerConfig>("set_strip_hardware_device", {
+      stripId,
+      deviceId,
+      deviceName,
+    }),
+  setStripAppProcess: (
+    stripId: string,
+    pid: number | null,
+    appName: string | null
+  ) =>
+    invoke<MixerConfig>("set_strip_app_process", {
+      stripId,
+      pid,
+      appName,
+    }),
+  updateStripParams: (payload: UpdateStripParamsPayload, persist: boolean) =>
+    invoke<MixerConfig>("update_strip_params", { payload, persist }),
+  addAppStrip: () => invoke<MixerConfig>("add_app_strip"),
+  removeAppStrip: (stripId: string) =>
+    invoke<MixerConfig>("remove_app_strip", { stripId }),
+  setMasterBusDevice: (busId: MixerBusId, deviceId: string | null) =>
+    invoke<MixerConfig>("set_master_bus_device", { busId, deviceId }),
+  updateMasterParams: (payload: UpdateMasterParamsPayload, persist: boolean) =>
+    invoke<MixerConfig>("update_master_params", { payload, persist }),
+  subscribeMixerMeters: (onFrame: (frame: MixerMeterFrame) => void) => {
+    const channel = new Channel<MixerMeterFrame>();
+    channel.onmessage = onFrame;
+    return invoke<void>("subscribe_mixer_meters", { onMeter: channel });
+  },
+  unsubscribeMixerMeters: () => invoke<void>("unsubscribe_mixer_meters"),
+  openVbCablePage: () => invoke<void>("open_vb_cable_page"),
 
   pickFolderDialog: async (defaultPath?: string): Promise<string | null> => {
     const selected = await open({

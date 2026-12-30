@@ -8,7 +8,7 @@ use uuid::Uuid;
 
 use crate::audio::probe_duration_ms;
 use crate::error::{AppError, AppResult};
-use crate::models::{AppConfig, AudioCategory, LibraryData, SoundItem};
+use crate::models::{AppConfig, AudioCategory, LibraryData, MixerConfig, SoundItem};
 
 pub const SUPPORTED_AUDIO_EXTENSIONS: [&str; 4] = ["mp3", "wav", "ogg", "flac"];
 
@@ -98,6 +98,7 @@ pub fn normalize_config(mut cfg: AppConfig, fallback_dir: &Path) -> AppConfig {
             cfg.output_device = None;
         }
     }
+    cfg.mixer = cfg.mixer.normalized();
     cfg
 }
 
@@ -121,6 +122,7 @@ pub fn load_or_init_config() -> AppResult<AppConfig> {
         library_dir: fallback_dir.to_string_lossy().to_string(),
         master_volume: 1.0,
         output_device: None,
+        mixer: MixerConfig::default(),
     };
     save_config(&cfg)?;
     Ok(cfg)
@@ -476,6 +478,7 @@ mod tests {
             library_dir: "   ".to_string(),
             master_volume: 4.5,
             output_device: Some("  ".to_string()),
+            mixer: MixerConfig::default(),
         };
 
         let normalized = normalize_config(raw, fallback);

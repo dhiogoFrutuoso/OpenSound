@@ -1,30 +1,33 @@
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex, RwLock};
 use std::thread;
 use std::time::Duration;
 
-use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use cpal::{Device, SampleFormat, SampleRate, Stream, StreamConfig};
 use ringbuf::traits::{Consumer, Producer, Split};
 use ringbuf::{HeapCons, HeapProd, HeapRb};
+use tauri::ipc::Channel;
 use tauri::{AppHandle, Emitter};
 
 use crate::audio::dsp::{
     db_to_linear, ramp_frames, soft_limit, GainRamp, RAMP_DURATION_MS, TARGET_CHANNELS,
     TARGET_SAMPLE_RATE,
 };
+use crate::audio::mixer::MixerEngine;
+use crate::audio::wasapi;
 use crate::audio::{decode_file, DecodedAudio};
 use crate::error::{AppError, AppResult};
-use crate::models::{AudioDeviceInfo, MeterPayload, PreviewState, VoiceStateEvent};
+use crate::models::{
+    AudioAppSession, AudioDeviceInfo, MasterBusConfig, MeterPayload, MixerBusId, MixerConfig,
+    MixerDevicesSnapshot, MixerMeterFrame, PreviewState, StripConfig, VoiceStateEvent,
+};
 
 /// Pre-allocated fixed polyphonic slots on the audio callback thread (zero heap growth).
 const MAX_EFFECT_VOICES: usize = 32;
 const RING_CAPACITY: usize = 256;
 
-/// Lock-free commands sent from control threads into the real-time audio callback.
+/// Lock-free commands sent from control threads into the real-time Voicepad generator.
 enum AudioCommand {
     TriggerEffect {
         token: u64,
@@ -57,7 +60,7 @@ enum VoiceLifecycleEvent {
     AllStopped,
 }
 
-/// Shared lock-free atomics between the real-time callback and control/telemetry threads.
+/// Shared lock-free atomics between the real-time Voicepad generator and control/telemetry threads.
 struct SharedAtomics {
     master_volume_bits: AtomicU32,
     peak_l_bits: AtomicU32,
@@ -90,7 +93,7 @@ impl SharedAtomics {
             .store(volume.clamp(0.0, 1.5).to_bits(), Ordering::Relaxed);
     }
 
-    /// Lock-free peak accumulation from the audio callback thread.
+    /// Lock-free peak accumulation from the real-time audio thread.
     #[inline]
     fn update_peaks(&self, peak_l: f32, peak_r: f32) {
         atomic_max_f32(&self.peak_l_bits, peak_l);
@@ -131,7 +134,7 @@ fn atomic_max_f32(slot: &AtomicU32, value: f32) {
     }
 }
 
-/// Real-time effect slot owned strictly by the `cpal` audio thread (no `String`, no locks).
+/// Real-time effect slot owned strictly by the real-time audio thread (no `String`, no locks).
 struct EffectSlot {
     token: u64,
     audio: Arc<DecodedAudio>,
@@ -148,7 +151,7 @@ enum PreviewTransition {
     Seeking(u64), // target frame bit-cast as f64::to_bits()
 }
 
-/// Real-time seekable preview slot owned strictly by the `cpal` audio thread.
+/// Real-time seekable preview slot owned strictly by the real-time audio thread.
 struct PreviewSlot {
     token: u64,
     audio: Arc<DecodedAudio>,
@@ -159,10 +162,9 @@ struct PreviewSlot {
     transition: PreviewTransition,
 }
 
-/// Strictly lock-free, zero-allocation real-time audio processor running inside the `cpal` callback.
-/// Architecture is structured around a canonical master bus so Phase 2 (WASAPI Loopback inputs)
-/// and Phase 3 (DJ Decks) can sum directly into `render_stereo_frame`.
-struct RealtimeProcessor {
+/// Strictly lock-free, zero-allocation Phase 1 Voicepad generator running at canonical 48 kHz
+/// stereo f32 directly inside the Phase 2 unified `MixerEngine` internal strip.
+pub struct VoicepadRealtimeSource {
     cmd_cons: HeapCons<AudioCommand>,
     reclaim_prod: HeapProd<Arc<DecodedAudio>>,
     lifecycle_prod: HeapProd<VoiceLifecycleEvent>,
@@ -170,21 +172,18 @@ struct RealtimeProcessor {
     effect_slots: [Option<EffectSlot>; MAX_EFFECT_VOICES],
     preview_slot: Option<PreviewSlot>,
     master_ramp: GainRamp,
-    frame_step: f64,
     ramp_len: usize,
     next_evict_cursor: usize,
 }
 
-impl RealtimeProcessor {
+impl VoicepadRealtimeSource {
     fn new(
         cmd_cons: HeapCons<AudioCommand>,
         reclaim_prod: HeapProd<Arc<DecodedAudio>>,
         lifecycle_prod: HeapProd<VoiceLifecycleEvent>,
         atomics: Arc<SharedAtomics>,
-        device_sample_rate: u32,
     ) -> Self {
         let initial_master = atomics.master_volume();
-        let rate = device_sample_rate.max(8_000);
         Self {
             cmd_cons,
             reclaim_prod,
@@ -193,8 +192,7 @@ impl RealtimeProcessor {
             effect_slots: [const { None }; MAX_EFFECT_VOICES],
             preview_slot: None,
             master_ramp: GainRamp::new(initial_master),
-            frame_step: f64::from(TARGET_SAMPLE_RATE) / f64::from(rate),
-            ramp_len: ramp_frames(rate, RAMP_DURATION_MS),
+            ramp_len: ramp_frames(TARGET_SAMPLE_RATE, RAMP_DURATION_MS),
             next_evict_cursor: 0,
         }
     }
@@ -202,7 +200,7 @@ impl RealtimeProcessor {
     #[inline]
     fn reclaim_audio(&mut self, audio: Arc<DecodedAudio>) {
         // Hand `Arc<DecodedAudio>` back to the background reclaim thread so `Drop` never frees
-        // memory on the real-time audio callback.
+        // memory on the real-time audio thread.
         let _ = self.reclaim_prod.try_push(audio);
     }
 
@@ -211,7 +209,6 @@ impl RealtimeProcessor {
         let _ = self.lifecycle_prod.try_push(event);
     }
 
-    /// Drains all pending lock-free commands at the start of each hardware audio block.
     fn drain_commands(&mut self) {
         while let Some(cmd) = self.cmd_cons.try_pop() {
             match cmd {
@@ -264,7 +261,6 @@ impl RealtimeProcessor {
                         let max_frame = preview.audio.frame_count().saturating_sub(1) as f64;
                         let clamped = target_frame.clamp(0.0, max_frame);
                         if preview.is_playing {
-                            // Short anti-click fade-out before jumping playhead
                             preview.gain_ramp.set_target(0.0, self.ramp_len / 2);
                             preview.transition = PreviewTransition::Seeking(clamped.to_bits());
                         } else {
@@ -307,13 +303,11 @@ impl RealtimeProcessor {
     }
 
     fn spawn_effect_slot(&mut self, token: u64, audio: Arc<DecodedAudio>, gain: f32) {
-        // 1. Prefer an empty slot
         let target_idx = self
             .effect_slots
             .iter()
             .position(|slot| slot.is_none())
             .unwrap_or_else(|| {
-                // 2. Otherwise steal in round-robin order and reclaim off-thread
                 let idx = self.next_evict_cursor % MAX_EFFECT_VOICES;
                 self.next_evict_cursor = self.next_evict_cursor.wrapping_add(1);
                 idx
@@ -336,7 +330,6 @@ impl RealtimeProcessor {
         });
     }
 
-    /// Processes a single stereo frame across all active buses with anti-click smoothing and soft limiting.
     #[inline]
     fn render_stereo_frame(&mut self) -> (f32, f32) {
         let mut mix_l = 0.0_f32;
@@ -355,7 +348,7 @@ impl RealtimeProcessor {
                         sample_stereo_interpolated(&slot.audio.samples, total_frames, slot.frame_pos);
                     mix_l += l * g;
                     mix_r += r * g;
-                    slot.frame_pos += self.frame_step;
+                    slot.frame_pos += 1.0;
 
                     if slot.stopping && slot.gain_ramp.is_finished() {
                         finished = true;
@@ -394,7 +387,7 @@ impl RealtimeProcessor {
                     );
                     mix_l += l * g;
                     mix_r += r * g;
-                    preview.frame_pos += self.frame_step;
+                    preview.frame_pos += 1.0;
 
                     if preview.gain_ramp.is_finished() {
                         match preview.transition {
@@ -432,96 +425,27 @@ impl RealtimeProcessor {
             }
         }
 
-        // 3. Master bus smoothing + transparent soft limiter
         let master = self.master_ramp.next_value();
         (soft_limit(mix_l * master), soft_limit(mix_r * master))
     }
 
-    fn render_block_f32(&mut self, data: &mut [f32], out_channels: usize) {
+    /// Renders an interleaved 48 kHz f32 stereo block directly into the Mixer's Internal Strip.
+    pub fn render_block_48k(&mut self, output: &mut [f32]) {
         self.drain_commands();
         let target_master = self.atomics.master_volume();
         self.master_ramp.set_target(target_master, self.ramp_len);
 
         let mut peak_l = 0.0_f32;
         let mut peak_r = 0.0_f32;
-        let stride = out_channels.max(1);
 
-        for frame in data.chunks_mut(stride) {
+        for frame in output.as_chunks_mut::<TARGET_CHANNELS>().0 {
             let (l, r) = self.render_stereo_frame();
+            frame[0] = l;
+            frame[1] = r;
             peak_l = peak_l.max(l.abs());
             peak_r = peak_r.max(r.abs());
-            write_frame_f32(frame, l, r);
         }
 
-        self.publish_block_telemetry(peak_l, peak_r);
-    }
-
-    fn render_block_i16(&mut self, data: &mut [i16], out_channels: usize) {
-        self.drain_commands();
-        let target_master = self.atomics.master_volume();
-        self.master_ramp.set_target(target_master, self.ramp_len);
-
-        let mut peak_l = 0.0_f32;
-        let mut peak_r = 0.0_f32;
-        let stride = out_channels.max(1);
-
-        for frame in data.chunks_mut(stride) {
-            let (l, r) = self.render_stereo_frame();
-            peak_l = peak_l.max(l.abs());
-            peak_r = peak_r.max(r.abs());
-            let li = (l.clamp(-1.0, 1.0) * f32::from(i16::MAX)) as i16;
-            let ri = (r.clamp(-1.0, 1.0) * f32::from(i16::MAX)) as i16;
-            match frame.len() {
-                1 => frame[0] = ((i32::from(li) + i32::from(ri)) / 2) as i16,
-                2 => {
-                    frame[0] = li;
-                    frame[1] = ri;
-                }
-                _ => {
-                    frame.fill(0);
-                    frame[0] = li;
-                    frame[1] = ri;
-                }
-            }
-        }
-
-        self.publish_block_telemetry(peak_l, peak_r);
-    }
-
-    fn render_block_u16(&mut self, data: &mut [u16], out_channels: usize) {
-        self.drain_commands();
-        let target_master = self.atomics.master_volume();
-        self.master_ramp.set_target(target_master, self.ramp_len);
-
-        let mut peak_l = 0.0_f32;
-        let mut peak_r = 0.0_f32;
-        let stride = out_channels.max(1);
-
-        for frame in data.chunks_mut(stride) {
-            let (l, r) = self.render_stereo_frame();
-            peak_l = peak_l.max(l.abs());
-            peak_r = peak_r.max(r.abs());
-            let lu = (((l.clamp(-1.0, 1.0) + 1.0) * 0.5) * f32::from(u16::MAX)) as u16;
-            let ru = (((r.clamp(-1.0, 1.0) + 1.0) * 0.5) * f32::from(u16::MAX)) as u16;
-            match frame.len() {
-                1 => frame[0] = ((u32::from(lu) + u32::from(ru)) / 2) as u16,
-                2 => {
-                    frame[0] = lu;
-                    frame[1] = ru;
-                }
-                _ => {
-                    frame.fill(u16::MAX / 2);
-                    frame[0] = lu;
-                    frame[1] = ru;
-                }
-            }
-        }
-
-        self.publish_block_telemetry(peak_l, peak_r);
-    }
-
-    #[inline]
-    fn publish_block_telemetry(&self, peak_l: f32, peak_r: f32) {
         if peak_l > 0.0 || peak_r > 0.0 {
             self.atomics.update_peaks(peak_l, peak_r);
         }
@@ -550,23 +474,7 @@ fn sample_stereo_interpolated(samples: &[f32], total_frames: usize, pos: f64) ->
     (l, r)
 }
 
-#[inline]
-fn write_frame_f32(frame: &mut [f32], l: f32, r: f32) {
-    match frame.len() {
-        1 => frame[0] = (l + r) * 0.5,
-        2 => {
-            frame[0] = l;
-            frame[1] = r;
-        }
-        _ => {
-            frame.fill(0.0);
-            frame[0] = l;
-            frame[1] = r;
-        }
-    }
-}
-
-/// Control-thread metadata for active voices (never accessed by the real-time audio callback).
+/// Control-thread metadata for active voices (never accessed by the real-time audio thread).
 #[derive(Default)]
 struct VoiceRegistry {
     active_effects: HashMap<u64, String>,
@@ -622,26 +530,14 @@ impl VoiceRegistry {
     }
 }
 
-struct TelemetryConsumers {
-    reclaim_cons: Option<HeapCons<Arc<DecodedAudio>>>,
-    lifecycle_cons: Option<HeapCons<VoiceLifecycleEvent>>,
-}
-
-enum StreamControl {
-    SwitchDevice {
-        device_name: Option<String>,
-        reply: Sender<AppResult<String>>,
-    },
-}
-
-/// Lock-free polyphonic low-latency audio engine backed by CPAL + ringbuf + Symphonia.
+/// Unified lock-free audio engine uniting Phase 1 Voicepad polyphonic playback
+/// and Phase 2 real-time WASAPI Multi-App Mixing Matrix.
 pub struct AudioEngine {
     atomics: Arc<SharedAtomics>,
-    cmd_prod: Arc<Mutex<Option<HeapProd<AudioCommand>>>>,
+    cmd_prod: Mutex<HeapProd<AudioCommand>>,
     registry: Arc<Mutex<VoiceRegistry>>,
     ram_cache: Arc<RwLock<HashMap<String, Arc<DecodedAudio>>>>,
-    stream_tx: Mutex<Sender<StreamControl>>,
-    active_device_name: Arc<RwLock<Option<String>>>,
+    mixer: MixerEngine,
     next_token: AtomicU64,
 }
 
@@ -649,111 +545,29 @@ impl AudioEngine {
     pub fn new(
         initial_volume: f32,
         initial_device: Option<String>,
+        initial_mixer: &MixerConfig,
         app: AppHandle,
     ) -> AppResult<Self> {
         let atomics = Arc::new(SharedAtomics::new(initial_volume));
-        let cmd_prod: Arc<Mutex<Option<HeapProd<AudioCommand>>>> = Arc::new(Mutex::new(None));
-        let telemetry_consumers = Arc::new(Mutex::new(TelemetryConsumers {
-            reclaim_cons: None,
-            lifecycle_cons: None,
-        }));
         let registry = Arc::new(Mutex::new(VoiceRegistry::default()));
         let ram_cache = Arc::new(RwLock::new(HashMap::new()));
-        let active_device_name = Arc::new(RwLock::new(initial_device.clone()));
 
-        let (stream_tx, stream_rx) = mpsc::channel::<StreamControl>();
+        let (c_prod, c_cons) = HeapRb::<AudioCommand>::new(RING_CAPACITY).split();
+        let (r_prod, mut r_cons) = HeapRb::<Arc<DecodedAudio>>::new(RING_CAPACITY).split();
+        let (l_prod, mut l_cons) = HeapRb::<VoiceLifecycleEvent>::new(RING_CAPACITY).split();
 
-        // 1. Dedicated OS thread that owns the `!Send` CPAL output stream.
-        let atomics_for_host = Arc::clone(&atomics);
-        let cmd_prod_for_host = Arc::clone(&cmd_prod);
-        let consumers_for_host = Arc::clone(&telemetry_consumers);
-        let registry_for_host = Arc::clone(&registry);
-        let active_device_for_host = Arc::clone(&active_device_name);
+        let voicepad_source =
+            VoicepadRealtimeSource::new(c_cons, r_prod, l_prod, Arc::clone(&atomics));
 
-        thread::Builder::new()
-            .name("opensound-audio-host".to_string())
-            .spawn(move || {
-                let mut current_stream: Option<Stream> = None;
+        // Boot unified Phase 2 48 kHz Mixer Engine driving Voicepad + WASAPI Capture/Loopback/Render
+        let mixer = MixerEngine::start(
+            initial_mixer,
+            initial_device.as_deref(),
+            voicepad_source,
+        )?;
 
-                let attach_stream = |device_name: Option<&str>| -> AppResult<(Stream, String)> {
-                    let (c_prod, c_cons) = HeapRb::<AudioCommand>::new(RING_CAPACITY).split();
-                    let (r_prod, r_cons) =
-                        HeapRb::<Arc<DecodedAudio>>::new(RING_CAPACITY).split();
-                    let (l_prod, l_cons) =
-                        HeapRb::<VoiceLifecycleEvent>::new(RING_CAPACITY).split();
-
-                    let (stream, resolved) = build_output_stream(
-                        device_name,
-                        c_cons,
-                        r_prod,
-                        l_prod,
-                        Arc::clone(&atomics_for_host),
-                    )?;
-
-                    if let Ok(mut guard) = cmd_prod_for_host.lock() {
-                        *guard = Some(c_prod);
-                    }
-                    if let Ok(mut guard) = consumers_for_host.lock() {
-                        guard.reclaim_cons = Some(r_cons);
-                        guard.lifecycle_cons = Some(l_cons);
-                    }
-                    if let Ok(mut guard) = registry_for_host.lock() {
-                        guard.active_effects.clear();
-                        guard.preview_meta = None;
-                    }
-                    atomics_for_host
-                        .preview_playing
-                        .store(false, Ordering::Relaxed);
-                    atomics_for_host.preview_pos_ms.store(0, Ordering::Relaxed);
-                    Ok((stream, resolved))
-                };
-
-                if let Ok((stream, resolved_name)) = attach_stream(initial_device.as_deref()) {
-                    if let Ok(mut guard) = active_device_for_host.write() {
-                        *guard = Some(resolved_name);
-                    }
-                    current_stream = Some(stream);
-                }
-
-                while let Ok(cmd) = stream_rx.recv() {
-                    match cmd {
-                        StreamControl::SwitchDevice { device_name, reply } => {
-                            // Drop old stream cleanly before opening next hardware stream
-                            current_stream = None;
-                            match attach_stream(device_name.as_deref()) {
-                                Ok((stream, resolved_name)) => {
-                                    current_stream = Some(stream);
-                                    if let Ok(mut guard) = active_device_for_host.write() {
-                                        *guard = Some(resolved_name.clone());
-                                    }
-                                    let _ = reply.send(Ok(resolved_name));
-                                }
-                                Err(err) => {
-                                    if device_name.is_some() {
-                                        if let Ok((fallback_stream, fallback_name)) =
-                                            attach_stream(None)
-                                        {
-                                            current_stream = Some(fallback_stream);
-                                            if let Ok(mut guard) = active_device_for_host.write() {
-                                                *guard = Some(fallback_name);
-                                            }
-                                        }
-                                    }
-                                    let _ = reply.send(Err(err));
-                                }
-                            }
-                        }
-                    }
-                }
-                drop(current_stream);
-            })
-            .map_err(|e| {
-                AppError::Audio(format!("Falha ao iniciar thread do motor de áudio: {e}"))
-            })?;
-
-        // 2. Background reclamation & push-telemetry thread (~30 Hz active, 0 Hz idle).
+        // Background reclamation & push-telemetry thread for Phase 1 Voicepad UI (~30 Hz active, 0 Hz idle)
         let atomics_for_tel = Arc::clone(&atomics);
-        let consumers_for_tel = Arc::clone(&telemetry_consumers);
         let registry_for_tel = Arc::clone(&registry);
 
         thread::Builder::new()
@@ -766,40 +580,32 @@ impl AudioEngine {
                     thread::sleep(Duration::from_millis(33));
 
                     // Reclaim dropped `Arc<DecodedAudio>` buffers safely off the audio thread
-                    if let Ok(mut guard) = consumers_for_tel.lock() {
-                        if let Some(reclaim_cons) = guard.reclaim_cons.as_mut() {
-                            while let Some(buf) = reclaim_cons.try_pop() {
-                                drop(buf);
-                            }
-                        }
-                        if let Some(lifecycle_cons) = guard.lifecycle_cons.as_mut() {
-                            if let Ok(mut reg) = registry_for_tel.lock() {
-                                while let Some(ev) = lifecycle_cons.try_pop() {
-                                    match ev {
-                                        VoiceLifecycleEvent::EffectFinished { token } => {
-                                            reg.active_effects.remove(&token);
-                                        }
-                                        VoiceLifecycleEvent::PreviewFinished { token } => {
-                                            if reg
-                                                .preview_meta
-                                                .as_ref()
-                                                .is_some_and(|m| m.token == token)
-                                            {
-                                                reg.preview_meta = None;
-                                            }
-                                        }
-                                        VoiceLifecycleEvent::AllStopped => {
-                                            reg.active_effects.clear();
-                                            reg.preview_meta = None;
-                                        }
+                    while let Some(buf) = r_cons.try_pop() {
+                        drop(buf);
+                    }
+
+                    if let Ok(mut reg) = registry_for_tel.lock() {
+                        while let Some(ev) = l_cons.try_pop() {
+                            match ev {
+                                VoiceLifecycleEvent::EffectFinished { token } => {
+                                    reg.active_effects.remove(&token);
+                                }
+                                VoiceLifecycleEvent::PreviewFinished { token } => {
+                                    if reg
+                                        .preview_meta
+                                        .as_ref()
+                                        .is_some_and(|m| m.token == token)
+                                    {
+                                        reg.preview_meta = None;
                                     }
+                                }
+                                VoiceLifecycleEvent::AllStopped => {
+                                    reg.active_effects.clear();
+                                    reg.preview_meta = None;
                                 }
                             }
                         }
-                    }
 
-                    // Emit voice/preview state only when changed
-                    if let Ok(reg) = registry_for_tel.lock() {
                         let current = reg.snapshot(&atomics_for_tel);
                         if current != last_state {
                             let _ = app.emit("audio:voice-state", &current);
@@ -807,7 +613,6 @@ impl AudioEngine {
                         }
                     }
 
-                    // Emit stereo peak meter only while active (plus one zero frame to settle)
                     let (peak_l, peak_r) = atomics_for_tel.take_peaks();
                     let is_nonzero = peak_l > 0.0005 || peak_r > 0.0005;
                     if is_nonzero || last_meter_nonzero {
@@ -822,23 +627,19 @@ impl AudioEngine {
 
         Ok(Self {
             atomics,
-            cmd_prod,
+            cmd_prod: Mutex::new(c_prod),
             registry,
             ram_cache,
-            stream_tx: Mutex::new(stream_tx),
-            active_device_name,
+            mixer,
             next_token: AtomicU64::new(1),
         })
     }
 
     fn push_command(&self, cmd: AudioCommand) -> AppResult<()> {
-        let mut guard = self
+        let mut prod = self
             .cmd_prod
             .lock()
             .map_err(|_| AppError::LockPoisoned("audio_cmd"))?;
-        let prod = guard.as_mut().ok_or_else(|| {
-            AppError::Audio("Nenhum dispositivo de saída de áudio está ativo no momento.".to_string())
-        })?;
         prod.try_push(cmd).map_err(|_| {
             AppError::Audio("Fila de comandos de áudio cheia; tente novamente.".to_string())
         })
@@ -848,66 +649,106 @@ impl AudioEngine {
         self.next_token.fetch_add(1, Ordering::Relaxed)
     }
 
-    /// Lists all available Windows audio output devices via CPAL.
+    // -------------------------------------------------------------------------
+    // Phase 1 Compatible Device & Master Controls (Synced with Master Bus A1)
+    // -------------------------------------------------------------------------
+
+    /// Lists all available Windows audio output devices (backed by WASAPI Render endpoints).
     pub fn list_output_devices(&self) -> AppResult<Vec<AudioDeviceInfo>> {
-        let host = cpal::default_host();
-        let default_name = host
-            .default_output_device()
-            .and_then(|d| d.name().ok())
-            .unwrap_or_default();
-
-        let devices = host
-            .output_devices()
-            .map_err(|e| AppError::Audio(format!("Falha ao enumerar dispositivos de saída: {e}")))?;
-
-        let mut list = Vec::new();
-        let mut seen = HashSet::new();
-
-        for device in devices {
-            if let Ok(name) = device.name() {
-                if seen.insert(name.clone()) {
-                    let is_default = name == default_name;
-                    list.push(AudioDeviceInfo { name, is_default });
-                }
-            }
-        }
-
-        list.sort_by(|a, b| b.is_default.cmp(&a.is_default).then(a.name.cmp(&b.name)));
-        Ok(list)
+        let snapshot = wasapi::list_mixer_devices()?;
+        Ok(snapshot
+            .render_devices
+            .into_iter()
+            .map(|d| AudioDeviceInfo {
+                name: d.name,
+                is_default: d.is_default,
+            })
+            .collect())
     }
 
-    /// Switches the active audio output device on the fly.
+    /// Switches the primary monitor output device (Master Bus A1) on the fly.
     pub fn set_output_device(&self, device_name: Option<String>) -> AppResult<String> {
-        let (reply_tx, reply_rx) = mpsc::channel();
-        {
-            let tx = self
-                .stream_tx
-                .lock()
-                .map_err(|_| AppError::LockPoisoned("audio_stream_tx"))?;
-            tx.send(StreamControl::SwitchDevice {
-                device_name,
-                reply: reply_tx,
-            })
-            .map_err(|_| {
-                AppError::Audio("Canal do host de áudio foi encerrado inesperadamente.".to_string())
-            })?;
+        let target = device_name
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| Some(wasapi::DEFAULT_DEVICE_SENTINEL.to_string()));
+        let attached = self.mixer.set_master_device(MixerBusId::A1, target)?;
+        match attached {
+            Some((_, resolved_name)) => Ok(resolved_name),
+            None => Err(AppError::Audio(
+                "Nenhum dispositivo de saída de áudio encontrado.".to_string(),
+            )),
         }
-
-        reply_rx
-            .recv_timeout(Duration::from_secs(5))
-            .map_err(|_| AppError::Audio("Tempo esgotado ao trocar dispositivo de áudio.".to_string()))?
     }
 
     pub fn current_device_name(&self) -> Option<String> {
-        self.active_device_name.read().ok().and_then(|g| g.clone())
+        self.mixer.active_master_device_name(MixerBusId::A1)
     }
 
-    /// Sets master gain atomically (linear scalar `0.0..=1.5`, smoothed in the DSP callback).
+    /// Sets Phase 1 Voicepad master gain atomically (`0.0..=1.5`, smoothed in DSP).
     pub fn set_master_volume(&self, volume: f32) {
         self.atomics.set_master_volume(volume);
     }
 
-    /// Preloads an `/efeitos` item into RAM for zero-latency triggering.
+    // -------------------------------------------------------------------------
+    // Phase 2 Mixer Delegations
+    // -------------------------------------------------------------------------
+
+    pub fn list_mixer_devices(&self) -> AppResult<MixerDevicesSnapshot> {
+        wasapi::list_mixer_devices()
+    }
+
+    pub fn list_audio_sessions(&self) -> AppResult<Vec<AudioAppSession>> {
+        wasapi::list_audio_sessions()
+    }
+
+    pub fn apply_strip_config(&self, strip: &StripConfig) {
+        self.mixer.apply_strip_config(strip);
+    }
+
+    pub fn apply_master_config(&self, master: &MasterBusConfig) {
+        self.mixer.apply_master_config(master);
+    }
+
+    pub fn sync_mixer_strips(&self, cfg: &MixerConfig) {
+        self.mixer.sync_strip_slots_from_config(cfg);
+    }
+
+    pub fn deactivate_strip(&self, strip_id: &str) {
+        self.mixer.deactivate_strip(strip_id);
+    }
+
+    pub fn set_strip_hardware_device(
+        &self,
+        strip_id: &str,
+        device_id: Option<String>,
+    ) -> AppResult<()> {
+        self.mixer.set_strip_hardware_device(strip_id, device_id)
+    }
+
+    pub fn set_strip_app_process(&self, strip_id: &str, pid: Option<u32>) -> AppResult<()> {
+        self.mixer.set_strip_app_process(strip_id, pid)
+    }
+
+    pub fn set_master_bus_device(
+        &self,
+        bus_id: MixerBusId,
+        device_id: Option<String>,
+    ) -> AppResult<Option<(String, String)>> {
+        self.mixer.set_master_device(bus_id, device_id)
+    }
+
+    pub fn subscribe_mixer_meters(&self, channel: Channel<MixerMeterFrame>) -> AppResult<()> {
+        self.mixer.subscribe_meters(channel)
+    }
+
+    pub fn unsubscribe_mixer_meters(&self) {
+        self.mixer.unsubscribe_meters();
+    }
+
+    // -------------------------------------------------------------------------
+    // Phase 1 Voicepad Cache, SFX & Preview Controls (100% Preserved)
+    // -------------------------------------------------------------------------
+
     pub fn preload_effect(&self, item_id: &str, path: &Path) -> AppResult<u64> {
         let decoded = Arc::new(decode_file(path)?);
         let duration_ms = decoded.duration_ms;
@@ -949,7 +790,6 @@ impl AudioEngine {
             .unwrap_or(false)
     }
 
-    /// Fires a pre-decoded `Arc<DecodedAudio>` directly into the lock-free audio queue.
     pub fn trigger_decoded_effect(
         &self,
         item_id: &str,
@@ -972,7 +812,6 @@ impl AudioEngine {
         Ok(())
     }
 
-    /// Fires an effect synchronously (used by global OS hotkeys where RAM cache is expected to hit).
     pub fn trigger_effect(
         &self,
         item_id: &str,
@@ -990,7 +829,6 @@ impl AudioEngine {
         self.trigger_decoded_effect(item_id, audio, gain_db)
     }
 
-    /// Resumes preview if the same `item_id` is already loaded. Returns `Some(PreviewState)` if handled.
     pub fn resume_if_current_preview(&self, item_id: &str, gain_db: f32) -> Option<PreviewState> {
         let token = {
             let reg = self.registry.lock().ok()?;
@@ -1010,7 +848,6 @@ impl AudioEngine {
         Some(self.get_voice_state().preview)
     }
 
-    /// Starts preview playback from a pre-decoded local track.
     pub fn play_decoded_local_preview(
         &self,
         item_id: &str,
@@ -1038,7 +875,6 @@ impl AudioEngine {
         Ok(self.get_voice_state().preview)
     }
 
-    /// Plays a pre-decoded remote audio preview (e.g. MyInstants) without touching disk.
     pub fn play_decoded_remote_preview(
         &self,
         remote_url: String,
@@ -1103,7 +939,6 @@ impl AudioEngine {
         let _ = self.push_command(AudioCommand::StopPreview);
     }
 
-    /// Click-free `Stop All`: initiates a 4 ms fade-out across all active voices and preview.
     pub fn stop_all(&self) {
         let _ = self.push_command(AudioCommand::StopAll);
     }
@@ -1114,106 +949,4 @@ impl AudioEngine {
             .map(|reg| reg.snapshot(&self.atomics))
             .unwrap_or_default()
     }
-}
-
-/// Resolves the requested CPAL output device (or system default) and builds a lock-free
-/// output stream targeting 48,000 Hz stereo f32 while adapting cleanly to hardware capabilities.
-fn build_output_stream(
-    preferred_device: Option<&str>,
-    cmd_cons: HeapCons<AudioCommand>,
-    reclaim_prod: HeapProd<Arc<DecodedAudio>>,
-    lifecycle_prod: HeapProd<VoiceLifecycleEvent>,
-    atomics: Arc<SharedAtomics>,
-) -> AppResult<(Stream, String)> {
-    let host = cpal::default_host();
-
-    let device: Device = if let Some(name) = preferred_device {
-        host.output_devices()
-            .ok()
-            .and_then(|mut devs| devs.find(|d| d.name().ok().as_deref() == Some(name)))
-            .or_else(|| host.default_output_device())
-            .ok_or_else(|| {
-                AppError::Audio("Nenhum dispositivo de saída de áudio encontrado.".to_string())
-            })?
-    } else {
-        host.default_output_device().ok_or_else(|| {
-            AppError::Audio("Nenhum dispositivo de saída padrão encontrado.".to_string())
-        })?
-    };
-
-    let resolved_name = device
-        .name()
-        .unwrap_or_else(|_| "Dispositivo Padrão".to_string());
-
-    let (stream_config, sample_format) = select_best_output_config(&device)?;
-    let out_channels = usize::from(stream_config.channels);
-    let mut processor = RealtimeProcessor::new(
-        cmd_cons,
-        reclaim_prod,
-        lifecycle_prod,
-        atomics,
-        stream_config.sample_rate.0,
-    );
-
-    let err_fn = |err| {
-        eprintln!("[OpenSound Audio] Erro no stream CPAL: {err}");
-    };
-
-    let stream = match sample_format {
-        SampleFormat::F32 => device.build_output_stream(
-            &stream_config,
-            move |data: &mut [f32], _| {
-                processor.render_block_f32(data, out_channels);
-            },
-            err_fn,
-            None,
-        ),
-        SampleFormat::I16 => device.build_output_stream(
-            &stream_config,
-            move |data: &mut [i16], _| {
-                processor.render_block_i16(data, out_channels);
-            },
-            err_fn,
-            None,
-        ),
-        SampleFormat::U16 => device.build_output_stream(
-            &stream_config,
-            move |data: &mut [u16], _| {
-                processor.render_block_u16(data, out_channels);
-            },
-            err_fn,
-            None,
-        ),
-        other => {
-            return Err(AppError::Audio(format!(
-                "Formato de saída não suportado por '{resolved_name}': {other:?}"
-            )));
-        }
-    }
-    .map_err(|e| AppError::Audio(format!("Falha ao abrir stream em '{resolved_name}': {e}")))?;
-
-    stream
-        .play()
-        .map_err(|e| AppError::Audio(format!("Falha ao iniciar reprodução em '{resolved_name}': {e}")))?;
-
-    Ok((stream, resolved_name))
-}
-
-fn select_best_output_config(device: &Device) -> AppResult<(StreamConfig, SampleFormat)> {
-    if let Ok(mut ranges) = device.supported_output_configs() {
-        if let Some(exact) = ranges.find(|r| {
-            usize::from(r.channels()) == TARGET_CHANNELS
-                && r.sample_format() == SampleFormat::F32
-                && r.min_sample_rate().0 <= TARGET_SAMPLE_RATE
-                && r.max_sample_rate().0 >= TARGET_SAMPLE_RATE
-        }) {
-            let cfg = exact.with_sample_rate(SampleRate(TARGET_SAMPLE_RATE));
-            return Ok((cfg.config(), SampleFormat::F32));
-        }
-    }
-
-    let default_cfg = device
-        .default_output_config()
-        .map_err(|e| AppError::Audio(format!("Falha ao ler configuração do dispositivo: {e}")))?;
-    Ok((default_cfg.config(), default_cfg.sample_format()))
 }

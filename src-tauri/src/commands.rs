@@ -6,13 +6,15 @@ use std::sync::Arc;
 use tauri::ipc::Channel;
 use tauri::{AppHandle, Emitter, State};
 
-use crate::audio::decode_file;
+use crate::audio::{decode_file, VB_CABLE_OFFICIAL_URL};
 use crate::downloader;
 use crate::error::{AppError, AppResult};
 use crate::models::{
-    AppConfig, AudioCategory, AudioDeviceInfo, BinaryProgressEvent, BinaryStatus,
-    ChangeLibraryDirResult, DownloadProgressEvent, MyInstantsResult, PreviewState, SoundItem,
-    UpdateSoundPayload, VoiceStateEvent, YouTubeDownloadRequest, YouTubeSearchResult,
+    AppConfig, AudioAppSession, AudioCategory, AudioDeviceInfo, BinaryProgressEvent, BinaryStatus,
+    ChangeLibraryDirResult, DownloadProgressEvent, MixerBusId, MixerConfig, MixerDevicesSnapshot,
+    MixerMeterFrame, MyInstantsResult, PreviewState, SoundItem, StripConfig, StripKind,
+    UpdateMasterParamsPayload, UpdateSoundPayload, UpdateStripParamsPayload, VoiceStateEvent,
+    YouTubeDownloadRequest, YouTubeSearchResult, DEFAULT_APP_STRIPS, MAX_APP_STRIPS,
 };
 use crate::storage;
 use crate::watcher;
@@ -153,14 +155,32 @@ pub fn set_output_device(
     state: State<'_, AppState>,
     device_name: Option<String>,
 ) -> AppResult<String> {
-    let resolved = state.audio.set_output_device(device_name)?;
+    let attached = state
+        .audio
+        .set_master_bus_device(MixerBusId::A1, device_name.clone())?;
+    let (resolved_id, resolved_name) = match attached {
+        Some(pair) => pair,
+        None => {
+            let name = state.audio.set_output_device(device_name)?;
+            (name.clone(), name)
+        }
+    };
     let mut cfg = state
         .config
         .write()
         .map_err(|_| AppError::LockPoisoned("config"))?;
-    cfg.output_device = Some(resolved.clone());
+    cfg.output_device = Some(resolved_name.clone());
+    if let Some(a1) = cfg
+        .mixer
+        .masters
+        .iter_mut()
+        .find(|m| m.id == MixerBusId::A1)
+    {
+        a1.device_id = Some(resolved_id);
+        a1.device_name = Some(resolved_name.clone());
+    }
     storage::save_config(&cfg)?;
-    Ok(resolved)
+    Ok(resolved_name)
 }
 
 #[tauri::command]
@@ -552,4 +572,329 @@ pub fn import_local_files(
     );
     downloader::import_local_audio_files(&lib_dir, paths, category)?;
     Ok(watcher::sync_library_and_notify(&app, &lib_dir))
+}
+
+// -----------------------------------------------------------------------------
+// Phase 2: Real-Time Windows Mixer, WASAPI Devices/Sessions, DSP & Routing
+// -----------------------------------------------------------------------------
+
+#[tauri::command]
+pub fn get_mixer_state(state: State<'_, AppState>) -> AppResult<MixerConfig> {
+    state
+        .config
+        .read()
+        .map(|c| c.mixer.clone())
+        .map_err(|_| AppError::LockPoisoned("config"))
+}
+
+#[tauri::command]
+pub fn list_mixer_devices(state: State<'_, AppState>) -> AppResult<MixerDevicesSnapshot> {
+    state.audio.list_mixer_devices()
+}
+
+#[tauri::command]
+pub fn list_audio_sessions(state: State<'_, AppState>) -> AppResult<Vec<AudioAppSession>> {
+    state.audio.list_audio_sessions()
+}
+
+#[tauri::command]
+pub fn set_strip_hardware_device(
+    state: State<'_, AppState>,
+    strip_id: String,
+    device_id: Option<String>,
+    device_name: Option<String>,
+) -> AppResult<MixerConfig> {
+    let clean_id = device_id.filter(|s| !s.trim().is_empty());
+    let clean_name = device_name.filter(|s| !s.trim().is_empty());
+
+    state
+        .audio
+        .set_strip_hardware_device(&strip_id, clean_id.clone())?;
+
+    let mut cfg = state
+        .config
+        .write()
+        .map_err(|_| AppError::LockPoisoned("config"))?;
+    let strip = cfg
+        .mixer
+        .strips
+        .iter_mut()
+        .find(|s| s.id == strip_id && s.kind == StripKind::Hardware)
+        .ok_or_else(|| AppError::NotFound("Strip físico não encontrado.".to_string()))?;
+
+    strip.device_id = clean_id;
+    strip.device_name = clean_name;
+    storage::save_config(&cfg)?;
+    Ok(cfg.mixer.clone())
+}
+
+#[tauri::command]
+pub fn set_strip_app_process(
+    state: State<'_, AppState>,
+    strip_id: String,
+    pid: Option<u32>,
+    app_name: Option<String>,
+) -> AppResult<MixerConfig> {
+    state.audio.set_strip_app_process(&strip_id, pid)?;
+
+    let mut cfg = state
+        .config
+        .write()
+        .map_err(|_| AppError::LockPoisoned("config"))?;
+    let strip = cfg
+        .mixer
+        .strips
+        .iter_mut()
+        .find(|s| s.id == strip_id && s.kind == StripKind::App)
+        .ok_or_else(|| AppError::NotFound("Strip de aplicativo não encontrado.".to_string()))?;
+
+    strip.app_pid = pid;
+    strip.app_name = if pid.is_some() {
+        app_name.filter(|s| !s.trim().is_empty())
+    } else {
+        None
+    };
+    storage::save_config(&cfg)?;
+    Ok(cfg.mixer.clone())
+}
+
+#[tauri::command]
+pub fn update_strip_params(
+    state: State<'_, AppState>,
+    payload: UpdateStripParamsPayload,
+    persist: bool,
+) -> AppResult<MixerConfig> {
+    let mut cfg = state
+        .config
+        .write()
+        .map_err(|_| AppError::LockPoisoned("config"))?;
+    let strip = cfg
+        .mixer
+        .strips
+        .iter_mut()
+        .find(|s| s.id == payload.id)
+        .ok_or_else(|| AppError::NotFound("Strip não encontrado no Mixador.".to_string()))?;
+
+    if let Some(label) = payload.label {
+        let trimmed = label.trim();
+        if !trimmed.is_empty() {
+            strip.label = trimmed.chars().take(32).collect();
+        }
+    }
+    if let Some(gain_db) = payload.gain_db {
+        if gain_db.is_finite() {
+            strip.gain_db = gain_db.clamp(-60.0, 12.0);
+        }
+    }
+    if let Some(muted) = payload.muted {
+        strip.muted = muted;
+    }
+    if let Some(solo) = payload.solo {
+        strip.solo = solo;
+    }
+    if let Some(mono) = payload.mono {
+        strip.mono = mono;
+    }
+    if let Some(gate) = payload.gate {
+        strip.gate = gate.clamped();
+    }
+    if let Some(comp) = payload.compressor {
+        strip.compressor = comp.clamped();
+    }
+    if let Some(eq) = payload.eq {
+        strip.eq = eq.clamped();
+    }
+    if let Some(routing) = payload.routing {
+        strip.routing = routing;
+    }
+
+    state.audio.apply_strip_config(strip);
+    if persist {
+        storage::save_config(&cfg)?;
+    }
+    Ok(cfg.mixer.clone())
+}
+
+#[tauri::command]
+pub fn add_app_strip(state: State<'_, AppState>) -> AppResult<MixerConfig> {
+    let mut cfg = state
+        .config
+        .write()
+        .map_err(|_| AppError::LockPoisoned("config"))?;
+
+    let existing_apps: Vec<usize> = cfg
+        .mixer
+        .strips
+        .iter()
+        .filter(|s| s.kind == StripKind::App)
+        .filter_map(|s| s.id.strip_prefix("app-")?.parse::<usize>().ok())
+        .collect();
+
+    if existing_apps.len() >= MAX_APP_STRIPS {
+        return Err(AppError::Validation(format!(
+            "Limite máximo de {MAX_APP_STRIPS} strips de aplicativos atingido."
+        )));
+    }
+
+    let next_idx = (1..=MAX_APP_STRIPS)
+        .find(|n| !existing_apps.contains(n))
+        .ok_or_else(|| {
+            AppError::Validation("Nenhum slot de strip de aplicativo disponível.".to_string())
+        })?;
+
+    let new_strip = StripConfig::new_app(next_idx);
+    // Insert right before the Internal Voicepad & DJ strip so layout stays organized
+    let insert_pos = cfg
+        .mixer
+        .strips
+        .iter()
+        .position(|s| s.kind == StripKind::Internal)
+        .unwrap_or(cfg.mixer.strips.len());
+    cfg.mixer.strips.insert(insert_pos, new_strip);
+
+    state.audio.sync_mixer_strips(&cfg.mixer);
+    storage::save_config(&cfg)?;
+    Ok(cfg.mixer.clone())
+}
+
+#[tauri::command]
+pub fn remove_app_strip(state: State<'_, AppState>, strip_id: String) -> AppResult<MixerConfig> {
+    let mut cfg = state
+        .config
+        .write()
+        .map_err(|_| AppError::LockPoisoned("config"))?;
+
+    let app_count = cfg
+        .mixer
+        .strips
+        .iter()
+        .filter(|s| s.kind == StripKind::App)
+        .count();
+
+    if app_count <= DEFAULT_APP_STRIPS {
+        return Err(AppError::Validation(format!(
+            "Mantenha pelo menos {DEFAULT_APP_STRIPS} strips de aplicativos no console."
+        )));
+    }
+
+    let idx = cfg
+        .mixer
+        .strips
+        .iter()
+        .position(|s| s.id == strip_id && s.kind == StripKind::App)
+        .ok_or_else(|| AppError::NotFound("Strip de aplicativo não encontrado.".to_string()))?;
+
+    cfg.mixer.strips.remove(idx);
+    state.audio.deactivate_strip(&strip_id);
+    state.audio.sync_mixer_strips(&cfg.mixer);
+    storage::save_config(&cfg)?;
+    Ok(cfg.mixer.clone())
+}
+
+#[tauri::command]
+pub fn set_master_bus_device(
+    state: State<'_, AppState>,
+    bus_id: MixerBusId,
+    device_id: Option<String>,
+) -> AppResult<MixerConfig> {
+    let clean_id = device_id.filter(|s| !s.trim().is_empty());
+    let attached = state.audio.set_master_bus_device(bus_id, clean_id)?;
+
+    let mut cfg = state
+        .config
+        .write()
+        .map_err(|_| AppError::LockPoisoned("config"))?;
+
+    let master = cfg
+        .mixer
+        .masters
+        .iter_mut()
+        .find(|m| m.id == bus_id)
+        .ok_or_else(|| AppError::NotFound("Barramento Master não encontrado.".to_string()))?;
+
+    match attached {
+        Some((resolved_id, resolved_name)) => {
+            master.device_id = Some(resolved_id);
+            master.device_name = Some(resolved_name.clone());
+            if bus_id == MixerBusId::A1 {
+                cfg.output_device = Some(resolved_name);
+            }
+        }
+        None => {
+            master.device_id = None;
+            master.device_name = None;
+        }
+    }
+
+    storage::save_config(&cfg)?;
+    Ok(cfg.mixer.clone())
+}
+
+#[tauri::command]
+pub fn update_master_params(
+    state: State<'_, AppState>,
+    payload: UpdateMasterParamsPayload,
+    persist: bool,
+) -> AppResult<MixerConfig> {
+    let mut cfg = state
+        .config
+        .write()
+        .map_err(|_| AppError::LockPoisoned("config"))?;
+    let master = cfg
+        .mixer
+        .masters
+        .iter_mut()
+        .find(|m| m.id == payload.id)
+        .ok_or_else(|| AppError::NotFound("Barramento Master não encontrado.".to_string()))?;
+
+    if let Some(gain_db) = payload.gain_db {
+        if gain_db.is_finite() {
+            master.gain_db = gain_db.clamp(-60.0, 12.0);
+        }
+    }
+    if let Some(muted) = payload.muted {
+        master.muted = muted;
+    }
+    if let Some(mono) = payload.mono {
+        master.mono = mono;
+    }
+    if let Some(eq) = payload.eq {
+        master.eq = eq.clamped();
+    }
+
+    state.audio.apply_master_config(master);
+    if persist {
+        storage::save_config(&cfg)?;
+    }
+    Ok(cfg.mixer.clone())
+}
+
+#[tauri::command]
+pub fn subscribe_mixer_meters(
+    state: State<'_, AppState>,
+    on_meter: Channel<MixerMeterFrame>,
+) -> AppResult<()> {
+    state.audio.subscribe_mixer_meters(on_meter)
+}
+
+#[tauri::command]
+pub fn unsubscribe_mixer_meters(state: State<'_, AppState>) {
+    state.audio.unsubscribe_mixer_meters();
+}
+
+#[tauri::command]
+pub fn open_vb_cable_page() -> AppResult<()> {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        Command::new("cmd")
+            .args(["/C", "start", "", VB_CABLE_OFFICIAL_URL])
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .map_err(|e| {
+                AppError::io("Não foi possível abrir a página oficial do VB-CABLE", e)
+            })?;
+    }
+    Ok(())
 }

@@ -1,148 +1,259 @@
-import React from "react";
-import { Cable, Gamepad2, Globe, Mic, Radio, Sliders } from "lucide-react";
+import React, { useEffect, useMemo, useState } from "react";
+import {
+  AppWindow,
+  CheckCircle2,
+  Plus,
+  RefreshCw,
+  Sliders,
+} from "lucide-react";
+import { clearMixerMeters, ingestMixerMeterFrame } from "../../lib/mixerMeters";
+import { tauriApi } from "../../lib/tauri";
+import { useAppStore } from "../../store/useAppStore";
+import type { MixerBusId } from "../../types";
+import { DspInspectorRack } from "../mixer/DspInspectorRack";
+import { MasterBusStrip } from "../mixer/MasterBusStrip";
+import { MixerChannelStrip } from "../mixer/MixerChannelStrip";
+import { VirtualCableBanner } from "../mixer/VirtualCableBanner";
 
-interface PlannedBusSpec {
-  id: string;
-  name: string;
-  source: string;
-  routing: string;
-  icon: React.ComponentType<{ className?: string }>;
-}
-
-const PLANNED_BUSES: PlannedBusSpec[] = [
-  {
-    id: "mic",
-    name: "Microfone",
-    source: "Entrada WASAPI Exclusiva/Compartilhada",
-    routing: "Bus B (Stream/Discord)",
-    icon: Mic,
-  },
-  {
-    id: "voicepad",
-    name: "Voicepad",
-    source: "Barramento Interno 48 kHz f32",
-    routing: "Bus A (Monitor) + Bus B (Stream)",
-    icon: Radio,
-  },
-  {
-    id: "dj",
-    name: "Painel DJ",
-    source: "Decks A + B (Fase 3)",
-    routing: "Bus A (Cue/Monitor) + Bus B (Master)",
-    icon: Sliders,
-  },
-  {
-    id: "games",
-    name: "Jogos / Apps",
-    source: "WASAPI Process Loopback (Windows 10/11)",
-    routing: "Bus A (Monitor) + Bus B (Stream)",
-    icon: Gamepad2,
-  },
-  {
-    id: "browser",
-    name: "Navegador / Mídia",
-    source: "WASAPI Process Loopback por PID",
-    routing: "Bus A (Monitor) + Bus B (Stream)",
-    icon: Globe,
-  },
-];
+type SelectedChannel =
+  | { kind: "strip"; id: string }
+  | { kind: "master"; id: MixerBusId };
 
 export const MixerTab: React.FC = () => {
-  return (
-    <div className="h-full overflow-y-auto p-4">
-      <div className="max-w-5xl mx-auto space-y-4">
-        {/* Honest Phase 2 Architecture Header */}
-        <section className="rounded-[4px] bg-chassis-900 border border-chassis-700 overflow-hidden">
-          <div className="px-4 py-2.5 border-b border-chassis-700 bg-chassis-950 flex flex-wrap items-center justify-between gap-3">
-            <div className="flex items-center gap-2">
-              <Cable className="w-3.5 h-3.5 text-signal-blue" />
-              <h1 className="text-[11px] font-mono uppercase tracking-[0.08em] text-ink-primary font-semibold">
-                Mixador Multi-App e Roteamento Virtual
-              </h1>
-            </div>
-            <span className="text-[10px] font-mono uppercase px-2 py-0.5 rounded-[2px] bg-well border border-signal-blue/40 text-signal-blue">
-              Arquitetura Pronta · Fase 2
-            </span>
-          </div>
+  const mixer = useAppStore((s) => s.mixer);
+  const mixerDevices = useAppStore((s) => s.mixerDevices);
+  const audioSessions = useAppStore((s) => s.audioSessions);
+  const refreshingMixer = useAppStore((s) => s.refreshingMixer);
 
-          <div className="p-4 grid grid-cols-1 lg:grid-cols-3 gap-4">
-            <div className="lg:col-span-2 space-y-2">
-              <p className="text-[12px] text-ink-primary font-medium">
-                O motor de áudio lock-free da Fase 1 já opera em 48 kHz / 32-bit
-                float estéreo preparado para somar barramentos de captura em
-                tempo real.
-              </p>
-              <p className="text-[12px] text-ink-secondary leading-relaxed">
-                Na Fase 2, este módulo ativará a captura por processo do Windows
-                (WASAPI Process Loopback), roteamento independente entre
-                Monitoração (Fone) e Saída Virtual (Discord/OBS), e cadeia DSP
-                por canal (Noise Gate, Compressor e EQ de 3 bandas).
-              </p>
-            </div>
+  const refreshMixerHardware = useAppStore((s) => s.refreshMixerHardware);
+  const refreshAudioSessions = useAppStore((s) => s.refreshAudioSessions);
+  const setStripHardwareDevice = useAppStore((s) => s.setStripHardwareDevice);
+  const setStripAppProcess = useAppStore((s) => s.setStripAppProcess);
+  const updateStripParams = useAppStore((s) => s.updateStripParams);
+  const addAppStrip = useAppStore((s) => s.addAppStrip);
+  const removeAppStrip = useAppStore((s) => s.removeAppStrip);
+  const setMasterBusDevice = useAppStore((s) => s.setMasterBusDevice);
+  const updateMasterParams = useAppStore((s) => s.updateMasterParams);
+  const clearAllSolo = useAppStore((s) => s.clearAllSolo);
+  const openVbCablePage = useAppStore((s) => s.openVbCablePage);
 
-            <div className="rounded-[3px] bg-well border border-chassis-700 p-3 space-y-1.5 text-[11px] font-mono">
-              <p className="text-[9px] uppercase tracking-[0.08em] text-ink-muted">
-                Topologia de Barramentos
-              </p>
-              <div className="flex justify-between text-ink-secondary">
-                <span>BUS A</span>
-                <span className="text-signal-blue">Monitor (Fone)</span>
-              </div>
-              <div className="flex justify-between text-ink-secondary">
-                <span>BUS B</span>
-                <span className="text-signal-amber">Stream / Mic Virtual</span>
-              </div>
-              <div className="flex justify-between text-ink-secondary">
-                <span>DSP</span>
-                <span className="text-ink-primary">Gate · Comp · 3-EQ</span>
-              </div>
-            </div>
-          </div>
-        </section>
+  const [selected, setSelected] = useState<SelectedChannel>({
+    kind: "strip",
+    id: "hw-1",
+  });
 
-        {/* Channel Architecture Blueprint Table (Non-Interactive Honest Spec) */}
-        <section className="rounded-[4px] bg-chassis-900 border border-chassis-700 overflow-hidden">
-          <div className="px-4 py-2 border-b border-chassis-700 bg-chassis-950 flex items-center justify-between">
-            <span className="text-[10px] font-mono uppercase tracking-[0.08em] text-ink-secondary">
-              Canais Planejados no Console (5 Barramentos)
-            </span>
-            <span className="text-[10px] font-mono text-ink-muted">
-              MODO ESPECIFICAÇÃO
-            </span>
-          </div>
+  // Subscribe to ~45 FPS zero-rerender VU meter Tauri Channel while Mixer tab is mounted
+  useEffect(() => {
+    void refreshMixerHardware(false);
+    void refreshAudioSessions();
 
-          <div className="divide-y divide-chassis-700/80">
-            {PLANNED_BUSES.map((bus, index) => {
-              const Icon = bus.icon;
-              return (
-                <div
-                  key={bus.id}
-                  className="px-4 py-3 flex flex-wrap items-center justify-between gap-3"
-                >
-                  <div className="flex items-center gap-3 min-w-[200px]">
-                    <span className="text-[10px] font-mono tabular-nums text-ink-muted w-6">
-                      CH{index + 1}
-                    </span>
-                    <div className="w-7 h-7 rounded-[3px] bg-well border border-chassis-700 flex items-center justify-center text-ink-secondary">
-                      <Icon className="w-3.5 h-3.5" />
-                    </div>
-                    <div>
-                      <p className="text-[12px] font-medium text-ink-primary">
-                        {bus.name}
-                      </p>
-                      <p className="text-[11px] text-ink-muted">{bus.source}</p>
-                    </div>
-                  </div>
+    void tauriApi.subscribeMixerMeters((frame) => {
+      ingestMixerMeterFrame(frame);
+    });
 
-                  <span className="text-[11px] font-mono text-ink-secondary px-2 py-0.5 rounded-[2px] bg-well border border-chassis-700">
-                    {bus.routing}
-                  </span>
-                </div>
-              );
-            })}
-          </div>
-        </section>
+    return () => {
+      void tauriApi.unsubscribeMixerMeters();
+      clearMixerMeters();
+    };
+  }, [refreshMixerHardware, refreshAudioSessions]);
+
+  const appStripCount = useMemo(
+    () => mixer?.strips.filter((s) => s.kind === "app").length ?? 0,
+    [mixer]
+  );
+
+  const anySoloActive = useMemo(
+    () => mixer?.strips.some((s) => s.solo) ?? false,
+    [mixer]
+  );
+
+  const selectedStrip = useMemo(() => {
+    if (!mixer || selected.kind !== "strip") return null;
+    return (
+      mixer.strips.find((s) => s.id === selected.id) ?? mixer.strips[0] ?? null
+    );
+  }, [mixer, selected]);
+
+  const selectedMaster = useMemo(() => {
+    if (!mixer || selected.kind !== "master") return null;
+    return mixer.masters.find((m) => m.id === selected.id) ?? null;
+  }, [mixer, selected]);
+
+  const captureDevices = mixerDevices?.captureDevices ?? [];
+  const renderDevices = mixerDevices?.renderDevices ?? [];
+  const virtualCableDetected = mixerDevices?.virtualCable.detected ?? true;
+
+  if (!mixer) {
+    return (
+      <div className="h-full flex items-center justify-center text-[12px] font-mono text-ink-muted">
+        Inicializando motor de mixagem WASAPI 48 kHz...
       </div>
+    );
+  }
+
+  return (
+    <div className="h-full flex flex-col bg-chassis-950 overflow-hidden">
+      {/* Top Console Control Bar */}
+      <div className="shrink-0 h-10 px-3 border-b border-chassis-700 bg-chassis-900 flex items-center justify-between gap-3">
+        <div className="flex items-center gap-2.5 min-w-0">
+          <Sliders className="w-3.5 h-3.5 text-signal-amber shrink-0" />
+          <span className="text-[11px] font-mono uppercase tracking-[0.08em] text-ink-primary font-semibold truncate">
+            MIXADOR EM TEMPO REAL · WASAPI + LOOPBACK
+          </span>
+          <span className="hidden md:inline text-[10px] font-mono tabular-nums px-1.5 py-0.5 rounded-[2px] bg-well border border-chassis-700 text-ink-muted">
+            {mixer.strips.length} ENTRADAS · {mixer.masters.length} MASTERS · 48.0 kHz
+          </span>
+
+          {mixerDevices?.virtualCable.detected && (
+            <span
+              title={mixerDevices.virtualCable.detectedDevices.join(", ")}
+              className="hidden xl:flex items-center gap-1 text-[10px] font-mono px-1.5 py-0.5 rounded-[2px] bg-well border border-signal-green/40 text-signal-green"
+            >
+              <CheckCircle2 className="w-3 h-3" />
+              CABO VIRTUAL PRONTO
+            </span>
+          )}
+
+          {anySoloActive && (
+            <button
+              type="button"
+              onClick={clearAllSolo}
+              className="px-2 py-0.5 rounded-[2px] bg-signal-yellow text-chassis-950 text-[10px] font-mono font-bold hover:bg-[#facc15]"
+            >
+              SOLO ATIVO · LIMPAR
+            </button>
+          )}
+        </div>
+
+        <div className="flex items-center gap-1.5 shrink-0">
+          <button
+            type="button"
+            disabled={appStripCount >= 6}
+            onClick={() => void addAppStrip()}
+            title="Adicionar novo strip de captura de aplicativo (até 6)"
+            className="flex items-center gap-1 px-2.5 py-1 rounded-[2px] bg-chassis-800 hover:bg-chassis-700 border border-chassis-600 text-ink-primary text-[11px] font-medium disabled:opacity-40 transition-colors duration-75"
+          >
+            <Plus className="w-3 h-3 text-signal-blue" />
+            <span>App Strip</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => void refreshAudioSessions()}
+            title="Atualizar lista de processos com sessões de áudio ativas (IAudioSessionManager2)"
+            className="flex items-center gap-1.5 px-2.5 py-1 rounded-[2px] bg-chassis-800 hover:bg-chassis-700 border border-chassis-600 text-ink-secondary hover:text-ink-primary text-[11px] transition-colors duration-75"
+          >
+            <AppWindow className="w-3 h-3 text-signal-blue" />
+            <span className="hidden sm:inline">Atualizar Apps</span>
+          </button>
+
+          <button
+            type="button"
+            disabled={refreshingMixer}
+            onClick={() => void refreshMixerHardware(false)}
+            title="Reescanear dispositivos WASAPI de entrada, saída e cabos virtuais"
+            className="flex items-center gap-1.5 px-2.5 py-1 rounded-[2px] bg-chassis-800 hover:bg-chassis-700 border border-chassis-600 text-ink-secondary hover:text-ink-primary text-[11px] disabled:opacity-50 transition-colors duration-75"
+          >
+            <RefreshCw
+              className={`w-3 h-3 ${refreshingMixer ? "animate-spin" : ""}`}
+            />
+            <span className="hidden sm:inline">Dispositivos</span>
+          </button>
+        </div>
+      </div>
+
+      {/* Virtual Cable Assistant Banner (non-blocking, only when no virtual cable is found) */}
+      {mixerDevices !== null && !virtualCableDetected && (
+        <VirtualCableBanner
+          refreshing={refreshingMixer}
+          onOpenVbCable={() => void openVbCablePage()}
+          onRecheck={() => void refreshMixerHardware(true)}
+        />
+      )}
+
+      {/* Main Horizontal Mixing Console Bay */}
+      <div className="flex-1 min-h-0 overflow-x-auto overflow-y-auto px-3 py-2.5">
+        <div className="flex items-stretch gap-3 min-w-max h-full">
+          {/* Input Strips Bank */}
+          <div className="flex flex-col gap-1.5">
+            <div className="flex items-center justify-between px-1 text-[9.5px] font-mono uppercase tracking-[0.08em] text-ink-muted">
+              <span>
+                ENTRADAS · HARDWARE (1–3) · PROCESS LOOPBACK (APPS) · INTERNO
+              </span>
+              <span>CLIQUE NO CANAL PARA AJUSTAR DSP</span>
+            </div>
+
+            <div className="flex items-stretch gap-2 flex-1">
+              {mixer.strips.map((strip) => (
+                <MixerChannelStrip
+                  key={strip.id}
+                  strip={strip}
+                  captureDevices={captureDevices}
+                  audioSessions={audioSessions}
+                  canRemove={strip.kind === "app" && appStripCount > 2}
+                  isSelected={
+                    selected.kind === "strip" && selected.id === strip.id
+                  }
+                  anySoloActive={anySoloActive}
+                  onSelect={() => setSelected({ kind: "strip", id: strip.id })}
+                  onUpdate={updateStripParams}
+                  onSelectHardwareDevice={(devId, devName) =>
+                    void setStripHardwareDevice(strip.id, devId, devName)
+                  }
+                  onSelectAppProcess={(pid, appName) =>
+                    void setStripAppProcess(strip.id, pid, appName)
+                  }
+                  onRemove={() => {
+                    if (selected.kind === "strip" && selected.id === strip.id) {
+                      setSelected({ kind: "strip", id: "hw-1" });
+                    }
+                    void removeAppStrip(strip.id);
+                  }}
+                />
+              ))}
+            </div>
+          </div>
+
+          {/* Machined Console Divider */}
+          <div className="w-px bg-chassis-600 my-4 shrink-0" />
+
+          {/* Master Output Buses Bank (A1–A3 Physical | B1–B2 Virtual) */}
+          <div className="flex flex-col gap-1.5">
+            <div className="flex items-center justify-between px-1 text-[9.5px] font-mono uppercase tracking-[0.08em]">
+              <span className="text-signal-blue">SAÍDAS FÍSICAS (A1–A3)</span>
+              <span className="text-signal-amber">
+                SAÍDAS VIRTUAIS (B1–B2)
+              </span>
+            </div>
+
+            <div className="flex items-stretch gap-2 flex-1">
+              {mixer.masters.map((master) => (
+                <MasterBusStrip
+                  key={master.id}
+                  master={master}
+                  renderDevices={renderDevices}
+                  isSelected={
+                    selected.kind === "master" && selected.id === master.id
+                  }
+                  onSelect={() => setSelected({ kind: "master", id: master.id })}
+                  onSelectDevice={(devId) =>
+                    void setMasterBusDevice(master.id, devId)
+                  }
+                  onUpdate={updateMasterParams}
+                />
+              ))}
+            </div>
+          </div>
+        </div>
+      </div>
+
+      {/* Bottom Selected-Channel DSP Rack Inspector */}
+      <DspInspectorRack
+        selectedStrip={selectedStrip}
+        selectedMaster={selectedMaster}
+        onUpdateStrip={updateStripParams}
+        onUpdateMaster={updateMasterParams}
+      />
     </div>
   );
 };

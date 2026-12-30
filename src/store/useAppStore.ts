@@ -3,12 +3,18 @@ import { tauriApi } from "../lib/tauri";
 import type {
   AppConfig,
   AppTab,
+  AudioAppSession,
   AudioDeviceInfo,
   BinaryProgressEvent,
   BinaryStatus,
+  MixerBusId,
+  MixerConfig,
+  MixerDevicesSnapshot,
   SoundItem,
   ToastMessage,
+  UpdateMasterParamsPayload,
   UpdateSoundPayload,
+  UpdateStripParamsPayload,
   VoiceStateEvent,
 } from "../types";
 
@@ -27,6 +33,12 @@ interface AppStoreState {
   pendingLibraryDir: string | null;
   changingLibraryDir: boolean;
   toasts: ToastMessage[];
+
+  // Phase 2: Mixer state
+  mixer: MixerConfig | null;
+  mixerDevices: MixerDevicesSnapshot | null;
+  audioSessions: AudioAppSession[];
+  refreshingMixer: boolean;
 
   setActiveTab: (tab: AppTab) => void;
   setDownloadModalOpen: (open: boolean) => void;
@@ -54,6 +66,36 @@ interface AppStoreState {
   openLibraryInExplorer: () => Promise<void>;
   checkBinaries: () => Promise<BinaryStatus | null>;
   installBinaries: () => Promise<void>;
+
+  // Phase 2: Mixer actions
+  refreshMixerHardware: (notifyIfVirtualFound?: boolean) => Promise<void>;
+  refreshAudioSessions: () => Promise<void>;
+  setStripHardwareDevice: (
+    stripId: string,
+    deviceId: string | null,
+    deviceName: string | null
+  ) => Promise<void>;
+  setStripAppProcess: (
+    stripId: string,
+    pid: number | null,
+    appName: string | null
+  ) => Promise<void>;
+  updateStripParams: (
+    payload: UpdateStripParamsPayload,
+    persist: boolean
+  ) => void;
+  addAppStrip: () => Promise<void>;
+  removeAppStrip: (stripId: string) => Promise<void>;
+  setMasterBusDevice: (
+    busId: MixerBusId,
+    deviceId: string | null
+  ) => Promise<void>;
+  updateMasterParams: (
+    payload: UpdateMasterParamsPayload,
+    persist: boolean
+  ) => void;
+  clearAllSolo: () => void;
+  openVbCablePage: () => Promise<void>;
 }
 
 const emptyVoiceState: VoiceStateEvent = {
@@ -82,6 +124,10 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   pendingLibraryDir: null,
   changingLibraryDir: false,
   toasts: [],
+  mixer: null,
+  mixerDevices: null,
+  audioSessions: [],
+  refreshingMixer: false,
 
   setActiveTab: (tab) => set({ activeTab: tab }),
   setDownloadModalOpen: (open) => {
@@ -110,19 +156,32 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
 
   initialize: async () => {
     try {
-      const [config, items, devices, activeDevice, voiceState, binaryStatus] =
-        await Promise.all([
-          tauriApi.getConfig(),
-          tauriApi.getLibrary(),
-          tauriApi.listOutputDevices(),
-          tauriApi.getActiveOutputDevice(),
-          tauriApi.getVoiceState(),
-          tauriApi.checkBinaries(),
-        ]);
+      const [
+        config,
+        items,
+        devices,
+        activeDevice,
+        voiceState,
+        binaryStatus,
+        mixerDevices,
+        audioSessions,
+      ] = await Promise.all([
+        tauriApi.getConfig(),
+        tauriApi.getLibrary(),
+        tauriApi.listOutputDevices(),
+        tauriApi.getActiveOutputDevice(),
+        tauriApi.getVoiceState(),
+        tauriApi.checkBinaries(),
+        tauriApi.listMixerDevices().catch(() => null),
+        tauriApi.listAudioSessions().catch(() => [] as AudioAppSession[]),
+      ]);
 
       set({
         initialized: true,
         config,
+        mixer: config.mixer,
+        mixerDevices,
+        audioSessions,
         items,
         devices,
         activeDeviceName:
@@ -363,6 +422,230 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     } catch (err) {
       set({ installingBinaries: false, binaryProgress: null });
       get().pushToast("error", `Falha ao instalar binários: ${String(err)}`);
+    }
+  },
+
+  refreshMixerHardware: async (notifyIfVirtualFound = false) => {
+    set({ refreshingMixer: true });
+    try {
+      const [mixerDevices, devices, activeDevice] = await Promise.all([
+        tauriApi.listMixerDevices(),
+        tauriApi.listOutputDevices(),
+        tauriApi.getActiveOutputDevice(),
+      ]);
+      set({
+        mixerDevices,
+        devices,
+        activeDeviceName: activeDevice ?? devices[0]?.name ?? null,
+        refreshingMixer: false,
+      });
+      if (notifyIfVirtualFound) {
+        if (mixerDevices.virtualCable.detected) {
+          get().pushToast(
+            "success",
+            `Cabo virtual detectado: ${mixerDevices.virtualCable.detectedDevices[0]}`
+          );
+        } else {
+          get().pushToast(
+            "info",
+            "Nenhum cabo virtual encontrado. Instale o VB-CABLE e clique em Verificar novamente."
+          );
+        }
+      }
+    } catch (err) {
+      set({ refreshingMixer: false });
+      get().pushToast(
+        "error",
+        `Erro ao atualizar dispositivos do Mixador: ${String(err)}`
+      );
+    }
+  },
+
+  refreshAudioSessions: async () => {
+    try {
+      const audioSessions = await tauriApi.listAudioSessions();
+      set({ audioSessions });
+    } catch (err) {
+      get().pushToast(
+        "error",
+        `Erro ao listar sessões de áudio do Windows: ${String(err)}`
+      );
+    }
+  },
+
+  setStripHardwareDevice: async (stripId, deviceId, deviceName) => {
+    try {
+      const mixer = await tauriApi.setStripHardwareDevice(
+        stripId,
+        deviceId,
+        deviceName
+      );
+      set((state) => ({
+        mixer,
+        config: state.config ? { ...state.config, mixer } : state.config,
+      }));
+    } catch (err) {
+      get().pushToast(
+        "error",
+        `Erro ao conectar entrada WASAPI: ${String(err)}`
+      );
+    }
+  },
+
+  setStripAppProcess: async (stripId, pid, appName) => {
+    try {
+      const mixer = await tauriApi.setStripAppProcess(stripId, pid, appName);
+      set((state) => ({
+        mixer,
+        config: state.config ? { ...state.config, mixer } : state.config,
+      }));
+      if (pid && appName) {
+        get().pushToast(
+          "success",
+          `Captura isolada ativada: ${appName} (PID ${pid})`
+        );
+      }
+    } catch (err) {
+      get().pushToast(
+        "error",
+        `Falha no Process Loopback do aplicativo: ${String(err)}`
+      );
+    }
+  },
+
+  updateStripParams: (payload, persist) => {
+    // Immediate optimistic local update for zero-latency fader/knob feel
+    set((state) => {
+      if (!state.mixer) return state;
+      const nextStrips = state.mixer.strips.map((strip) => {
+        if (strip.id !== payload.id) return strip;
+        return {
+          ...strip,
+          label: payload.label ?? strip.label,
+          gainDb: payload.gainDb ?? strip.gainDb,
+          muted: payload.muted ?? strip.muted,
+          solo: payload.solo ?? strip.solo,
+          mono: payload.mono ?? strip.mono,
+          gate: payload.gate ?? strip.gate,
+          compressor: payload.compressor ?? strip.compressor,
+          eq: payload.eq ?? strip.eq,
+          routing: payload.routing ?? strip.routing,
+        };
+      });
+      const nextMixer = { ...state.mixer, strips: nextStrips };
+      return {
+        mixer: nextMixer,
+        config: state.config
+          ? { ...state.config, mixer: nextMixer }
+          : state.config,
+      };
+    });
+
+    void tauriApi.updateStripParams(payload, persist).catch((err) => {
+      if (persist) {
+        get().pushToast("error", `Erro ao salvar canal: ${String(err)}`);
+      }
+    });
+  },
+
+  addAppStrip: async () => {
+    try {
+      const mixer = await tauriApi.addAppStrip();
+      set((state) => ({
+        mixer,
+        config: state.config ? { ...state.config, mixer } : state.config,
+      }));
+    } catch (err) {
+      get().pushToast("error", String(err));
+    }
+  },
+
+  removeAppStrip: async (stripId) => {
+    try {
+      const mixer = await tauriApi.removeAppStrip(stripId);
+      set((state) => ({
+        mixer,
+        config: state.config ? { ...state.config, mixer } : state.config,
+      }));
+    } catch (err) {
+      get().pushToast("error", String(err));
+    }
+  },
+
+  setMasterBusDevice: async (busId, deviceId) => {
+    try {
+      const mixer = await tauriApi.setMasterBusDevice(busId, deviceId);
+      const a1Name =
+        mixer.masters.find((m) => m.id === "A1")?.deviceName ?? null;
+      set((state) => ({
+        mixer,
+        activeDeviceName: busId === "A1" ? a1Name : state.activeDeviceName,
+        config: state.config
+          ? {
+              ...state.config,
+              mixer,
+              outputDevice: busId === "A1" ? a1Name : state.config.outputDevice,
+            }
+          : state.config,
+      }));
+    } catch (err) {
+      get().pushToast(
+        "error",
+        `Erro ao configurar saída ${busId}: ${String(err)}`
+      );
+    }
+  },
+
+  updateMasterParams: (payload, persist) => {
+    set((state) => {
+      if (!state.mixer) return state;
+      const nextMasters = state.mixer.masters.map((master) => {
+        if (master.id !== payload.id) return master;
+        return {
+          ...master,
+          gainDb: payload.gainDb ?? master.gainDb,
+          muted: payload.muted ?? master.muted,
+          mono: payload.mono ?? master.mono,
+          eq: payload.eq ?? master.eq,
+        };
+      });
+      const nextMixer = { ...state.mixer, masters: nextMasters };
+      return {
+        mixer: nextMixer,
+        config: state.config
+          ? { ...state.config, mixer: nextMixer }
+          : state.config,
+      };
+    });
+
+    void tauriApi.updateMasterParams(payload, persist).catch((err) => {
+      if (persist) {
+        get().pushToast(
+          "error",
+          `Erro ao salvar barramento ${payload.id}: ${String(err)}`
+        );
+      }
+    });
+  },
+
+  clearAllSolo: () => {
+    const mixer = get().mixer;
+    if (!mixer) return;
+    for (const strip of mixer.strips) {
+      if (strip.solo) {
+        get().updateStripParams({ id: strip.id, solo: false }, true);
+      }
+    }
+  },
+
+  openVbCablePage: async () => {
+    try {
+      await tauriApi.openVbCablePage();
+    } catch (err) {
+      get().pushToast(
+        "error",
+        `Erro ao abrir página do VB-CABLE: ${String(err)}`
+      );
     }
   },
 }));

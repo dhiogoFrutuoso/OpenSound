@@ -51,10 +51,11 @@ pub fn run() {
             // 2. Reconcile %APPDATA%\OpenSound\library.json against disk
             let library = storage::reconcile_library(&library_dir).unwrap_or_default();
 
-            // 3. Boot lock-free 48kHz stereo f32 polyphonic audio engine
+            // 3. Boot lock-free 48kHz stereo f32 unified audio & mixer engine
             let audio = AudioEngine::new(
                 config.master_volume,
                 config.output_device.clone(),
+                &config.mixer,
                 handle.clone(),
             )?;
 
@@ -129,6 +130,19 @@ pub fn run() {
             commands::preview_remote_audio,
             commands::download_myinstants_sound,
             commands::import_local_files,
+            commands::get_mixer_state,
+            commands::list_mixer_devices,
+            commands::list_audio_sessions,
+            commands::set_strip_hardware_device,
+            commands::set_strip_app_process,
+            commands::update_strip_params,
+            commands::add_app_strip,
+            commands::remove_app_strip,
+            commands::set_master_bus_device,
+            commands::update_master_params,
+            commands::subscribe_mixer_meters,
+            commands::unsubscribe_mixer_meters,
+            commands::open_vb_cable_page,
         ])
         .run(tauri::generate_context!());
 

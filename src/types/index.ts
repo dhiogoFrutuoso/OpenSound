@@ -6,6 +6,7 @@ export interface AppConfig {
   libraryDir: string;
   masterVolume: number;
   outputDevice: string | null;
+  mixer: MixerConfig;
 }
 
 export interface HotCue {
@@ -117,4 +118,137 @@ export interface ToastMessage {
   id: string;
   kind: "info" | "success" | "error";
   text: string;
+}
+
+// -----------------------------------------------------------------------------
+// Phase 2: Real-Time Windows Mixer Types
+// -----------------------------------------------------------------------------
+
+export type MixerBusId = "A1" | "A2" | "A3" | "B1" | "B2";
+export type StripKind = "hardware" | "app" | "internal";
+
+export interface EqSettings {
+  enabled: boolean;
+  lowDb: number;
+  midDb: number;
+  highDb: number;
+}
+
+export interface NoiseGateSettings {
+  enabled: boolean;
+  thresholdDb: number;
+  attackMs: number;
+  releaseMs: number;
+}
+
+export interface CompressorSettings {
+  enabled: boolean;
+  thresholdDb: number;
+  ratio: number;
+  makeupDb: number;
+}
+
+export interface RoutingMatrix {
+  a1: boolean;
+  a2: boolean;
+  a3: boolean;
+  b1: boolean;
+  b2: boolean;
+}
+
+export interface StripConfig {
+  id: string;
+  label: string;
+  kind: StripKind;
+  deviceId: string | null;
+  deviceName: string | null;
+  appPid: number | null;
+  appName: string | null;
+  gainDb: number;
+  muted: boolean;
+  solo: boolean;
+  mono: boolean;
+  gate: NoiseGateSettings;
+  compressor: CompressorSettings;
+  eq: EqSettings;
+  routing: RoutingMatrix;
+}
+
+export interface MasterBusConfig {
+  id: MixerBusId;
+  label: string;
+  isVirtual: boolean;
+  deviceId: string | null;
+  deviceName: string | null;
+  gainDb: number;
+  muted: boolean;
+  mono: boolean;
+  eq: EqSettings;
+}
+
+export interface MixerConfig {
+  strips: StripConfig[];
+  masters: MasterBusConfig[];
+}
+
+export interface MixerDeviceInfo {
+  id: string;
+  name: string;
+  isDefault: boolean;
+  isVirtual: boolean;
+}
+
+export interface AudioAppSession {
+  pid: number;
+  processName: string;
+  displayName: string;
+  isActive: boolean;
+}
+
+export interface VirtualCableStatus {
+  detected: boolean;
+  detectedDevices: string[];
+  recommendedUrl: string;
+}
+
+export interface MixerDevicesSnapshot {
+  captureDevices: MixerDeviceInfo[];
+  renderDevices: MixerDeviceInfo[];
+  virtualCable: VirtualCableStatus;
+}
+
+export interface ChannelMeterLevel {
+  id: string;
+  peakL: number;
+  peakR: number;
+  rmsL: number;
+  rmsR: number;
+  gateOpen: boolean;
+  gainReductionDb: number;
+}
+
+export interface MixerMeterFrame {
+  strips: ChannelMeterLevel[];
+  masters: ChannelMeterLevel[];
+}
+
+export interface UpdateStripParamsPayload {
+  id: string;
+  label?: string;
+  gainDb?: number;
+  muted?: boolean;
+  solo?: boolean;
+  mono?: boolean;
+  gate?: NoiseGateSettings;
+  compressor?: CompressorSettings;
+  eq?: EqSettings;
+  routing?: RoutingMatrix;
+}
+
+export interface UpdateMasterParamsPayload {
+  id: MixerBusId;
+  gainDb?: number;
+  muted?: boolean;
+  mono?: boolean;
+  eq?: EqSettings;
 }

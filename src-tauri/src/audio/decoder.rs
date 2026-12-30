@@ -228,7 +228,11 @@ fn decode_media_source(source: Box<dyn MediaSource>, hint: Hint) -> AppResult<De
     let final_samples = if src_rate == TARGET_SAMPLE_RATE {
         stereo_samples
     } else {
-        resample_stereo_linear(&stereo_samples, src_rate, TARGET_SAMPLE_RATE)
+        crate::audio::resampler::resample_offline_stereo(
+            &stereo_samples,
+            src_rate,
+            TARGET_SAMPLE_RATE,
+        )
     };
 
     let frames = final_samples.len() / TARGET_CHANNELS;
@@ -240,33 +244,4 @@ fn decode_media_source(source: Box<dyn MediaSource>, hint: Hint) -> AppResult<De
         channels: TARGET_CHANNELS,
         duration_ms,
     })
-}
-
-/// High-speed linear resampler converting interleaved stereo f32 PCM to `dst_rate` (48,000 Hz).
-fn resample_stereo_linear(input: &[f32], src_rate: u32, dst_rate: u32) -> Vec<f32> {
-    let src_frames = input.len() / TARGET_CHANNELS;
-    if src_frames < 2 || src_rate == 0 || dst_rate == 0 {
-        return input.to_vec();
-    }
-
-    let ratio = f64::from(src_rate) / f64::from(dst_rate);
-    let dst_frames = ((src_frames as f64) / ratio).ceil() as usize;
-    let mut output = Vec::with_capacity(dst_frames * TARGET_CHANNELS);
-
-    for out_idx in 0..dst_frames {
-        let src_pos = out_idx as f64 * ratio;
-        let idx0 = (src_pos.floor() as usize).min(src_frames - 1);
-        let idx1 = (idx0 + 1).min(src_frames - 1);
-        let frac = (src_pos - idx0 as f64) as f32;
-
-        let l0 = input[idx0 * 2];
-        let r0 = input[idx0 * 2 + 1];
-        let l1 = input[idx1 * 2];
-        let r1 = input[idx1 * 2 + 1];
-
-        output.push(l0 + (l1 - l0) * frac);
-        output.push(r0 + (r1 - r0) * frac);
-    }
-
-    output
 }
