@@ -1,6 +1,6 @@
 [package]
 name = "opensound"
-version = "0.3.0"
+version = "0.3.1"
 description = "OpenSound - Open-source low-latency Windows soundboard, mixer, and DJ studio"
 authors = ["OpenSound Contributors"]
 license = "MIT"
@@ -59,6 +59,7 @@ windows = { version = "0.58", features = [
     "Win32_Media_Multimedia",
     "Win32_Security",
     "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
     "Win32_System_Com",
     "Win32_System_Com_StructuredStorage",
     "Win32_System_Diagnostics_ToolHelp",

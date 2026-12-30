@@ -62,6 +62,9 @@ enum MixerRtCommand {
         prod: HeapProd<f32>,
     },
     DetachCueOutput,
+    AttachApoSink {
+        sink: Option<ApoRealtimeSink>,
+    },
 }
 
 /// Old ring buffer endpoints returned from the real-time thread for safe off-thread deallocation.
@@ -69,6 +72,7 @@ enum MixerRtCommand {
 enum ReclaimEndpoint {
     Cons(HeapCons<f32>),
     Prod(HeapProd<f32>),
+    ApoSink(ApoRealtimeSink),
 }
 
 #[inline]
@@ -296,6 +300,8 @@ impl MasterAtomicState {
 struct SharedMixerAtomics {
     strips: [StripAtomicState; MAX_TOTAL_STRIPS],
     masters: [MasterAtomicState; MASTER_BUS_COUNT],
+    a1_footer_peak_l: AtomicF32,
+    a1_footer_peak_r: AtomicF32,
     apo_direct_b1: AtomicBool,
     apo_excluded_hw_slot: AtomicU8, // 255 = none; 0..MAX_HARDWARE_STRIPS = auto-excluded from B1 in MixAdditive
     cue_mix_into_a1: AtomicBool,    // true when CUE routes to main headphones A1 (isolated from B1/B2)
@@ -306,10 +312,19 @@ impl SharedMixerAtomics {
         Self {
             strips: std::array::from_fn(|_| StripAtomicState::new()),
             masters: std::array::from_fn(|_| MasterAtomicState::new()),
+            a1_footer_peak_l: AtomicF32::new(0.0),
+            a1_footer_peak_r: AtomicF32::new(0.0),
             apo_direct_b1: AtomicBool::new(false),
             apo_excluded_hw_slot: AtomicU8::new(u8::MAX),
             cue_mix_into_a1: AtomicBool::new(true),
         }
+    }
+
+    pub fn take_a1_footer_peaks(&self) -> (f32, f32) {
+        (
+            self.a1_footer_peak_l.swap(0.0, Ordering::Relaxed),
+            self.a1_footer_peak_r.swap(0.0, Ordering::Relaxed),
+        )
     }
 }
 
@@ -405,6 +420,11 @@ impl MixerRealtimeKernel {
                 MixerRtCommand::DetachCueOutput => {
                     if let Some(old) = self.cue_output.take() {
                         let _ = self.reclaim_prod.try_push(ReclaimEndpoint::Prod(old));
+                    }
+                }
+                MixerRtCommand::AttachApoSink { sink } => {
+                    if let Some(old) = std::mem::replace(&mut self.apo_sink, sink) {
+                        let _ = self.reclaim_prod.try_push(ReclaimEndpoint::ApoSink(old));
                     }
                 }
             }
@@ -516,6 +536,10 @@ impl MixerRealtimeKernel {
             let buf = &mut self.master_accum[bus_idx];
             let stats = self.master_dsps[bus_idx].process_block(buf, &params);
             master_atom.publish_meter(stats);
+            if bus_idx == MixerBusId::A1.index() {
+                atomic_max_f32(&self.atomics.a1_footer_peak_l, stats.peak_l);
+                atomic_max_f32(&self.atomics.a1_footer_peak_r, stats.peak_r);
+            }
 
             if bus_idx == MixerBusId::B1.index() && apo_b1 {
                 if let Some(ref sink) = self.apo_sink {
@@ -525,6 +549,18 @@ impl MixerRealtimeKernel {
                 let _ = prod.push_slice(buf);
             }
         }
+    }
+}
+
+/// Lock-free read-only peak tap for `GlobalFooter`'s `<CanvasVuMeter />` synced to Master Bus A1.
+#[derive(Clone)]
+pub struct A1MeterTap {
+    atomics: Arc<SharedMixerAtomics>,
+}
+
+impl A1MeterTap {
+    pub fn take_peaks(&self) -> (f32, f32) {
+        self.atomics.take_a1_footer_peaks()
     }
 }
 
@@ -993,6 +1029,157 @@ impl MixerEngine {
             .read()
             .ok()
             .and_then(|g| g[bus_id.index()].as_ref().map(|(_, name)| name.clone()))
+    }
+
+    pub fn take_a1_footer_peaks(&self) -> (f32, f32) {
+        self.atomics.take_a1_footer_peaks()
+    }
+
+    pub fn a1_meter_tap(&self) -> A1MeterTap {
+        A1MeterTap {
+            atomics: Arc::clone(&self.atomics),
+        }
+    }
+
+    pub fn set_a1_master_gain_and_mute(&self, gain_db: f32, muted: bool) {
+        let a1 = &self.atomics.masters[MixerBusId::A1.index()];
+        a1.gain_db
+            .store(gain_db.clamp(-60.0, 12.0), Ordering::Relaxed);
+        a1.muted.store(muted, Ordering::Relaxed);
+    }
+
+    pub fn set_apo_sink(&self, sink: Option<ApoRealtimeSink>) {
+        let _ = self.send_rt_cmd(MixerRtCommand::AttachApoSink { sink });
+    }
+
+    /// Cleanly detaches and stops all live WASAPI capture, loopback, render, and CUE streams
+    /// before `Audiosrv` restarts so Windows never blocks service shutdown on open client handles.
+    pub fn suspend_all_wasapi_streams(&self) {
+        for slot in 0..INTERNAL_STRIP_SLOT {
+            let _ = self.send_rt_cmd(MixerRtCommand::DetachStripInput { slot });
+        }
+        for bus_idx in 0..MASTER_BUS_COUNT {
+            let _ = self.send_rt_cmd(MixerRtCommand::DetachMasterOutput { bus_idx });
+        }
+        let _ = self.send_rt_cmd(MixerRtCommand::DetachCueOutput);
+
+        if let Ok(mut caps) = self.capture_handles.lock() {
+            caps.clear();
+        }
+        if let Ok(mut renders) = self.render_handles.lock() {
+            for slot in renders.iter_mut() {
+                *slot = None;
+            }
+        }
+        if let Ok(mut cue) = self.cue_render_handle.lock() {
+            *cue = None;
+        }
+    }
+
+    /// Signals every running WASAPI thread to drop and recreate its `IAudioClient` immediately.
+    pub fn trigger_reconnect_all_streams(&self) {
+        if let Ok(caps) = self.capture_handles.lock() {
+            for handle in caps.values() {
+                handle.trigger_reconnect();
+            }
+        }
+        if let Ok(renders) = self.render_handles.lock() {
+            for handle in renders.iter().flatten() {
+                handle.trigger_reconnect();
+            }
+        }
+        if let Ok(cue) = self.cue_render_handle.lock() {
+            if let Some(handle) = cue.as_ref() {
+                handle.trigger_reconnect();
+            }
+        }
+    }
+
+    /// Reopens all configured WASAPI Render (`A1..B2`, `CUE`), Hardware Capture (`hw-1..3`),
+    /// and Process Loopback (`app-1..6`) streams after `Audiosrv` restarts, retrying briefly
+    /// while Windows Audio Service brings endpoints back online.
+    pub fn reinitialize_all_audio_streams(
+        &self,
+        mixer_cfg: &MixerConfig,
+        apo_cfg: &ApoConfig,
+        dj_cfg: &DjConfig,
+        fallback_a1_device: Option<&str>,
+    ) {
+        self.suspend_all_wasapi_streams();
+
+        // Wait briefly until WASAPI enumerator responds after Audiosrv restart (up to ~2.5s)
+        for attempt in 0..10 {
+            if let Ok(snap) = wasapi::list_mixer_devices() {
+                if !snap.render_devices.is_empty() {
+                    break;
+                }
+            }
+            if attempt < 9 {
+                thread::sleep(Duration::from_millis(250));
+            }
+        }
+
+        // 1. Re-attach Master Buses (A1..B2)
+        for master in &mixer_cfg.masters {
+            self.atomics.masters[master.id.index()].apply_config(master);
+            let target_dev = if master.id == MixerBusId::A1 {
+                master
+                    .device_id
+                    .clone()
+                    .or_else(|| fallback_a1_device.map(ToString::to_string))
+                    .or_else(|| Some(DEFAULT_DEVICE_SENTINEL.to_string()))
+            } else {
+                master.device_id.clone()
+            };
+
+            if let Some(dev_id) = target_dev {
+                let mut attached = false;
+                for retry in 0..4 {
+                    if self.set_master_device(master.id, Some(dev_id.clone())).is_ok() {
+                        attached = true;
+                        break;
+                    }
+                    if retry < 3 {
+                        thread::sleep(Duration::from_millis(250));
+                    }
+                }
+                if !attached && master.id == MixerBusId::A1 {
+                    let _ = self
+                        .set_master_device(MixerBusId::A1, Some(DEFAULT_DEVICE_SENTINEL.to_string()));
+                }
+            }
+        }
+
+        // 2. Re-attach Hardware Capture inputs (e.g. Microfone 1) & App Loopbacks
+        for strip in &mixer_cfg.strips {
+            if strip.kind == StripKind::Hardware {
+                if let Some(ref dev_id) = strip.device_id {
+                    for retry in 0..4 {
+                        if self
+                            .set_strip_hardware_device(&strip.id, Some(dev_id.clone()))
+                            .is_ok()
+                        {
+                            break;
+                        }
+                        if retry < 3 {
+                            thread::sleep(Duration::from_millis(250));
+                        }
+                    }
+                }
+            } else if strip.kind == StripKind::App {
+                if let Some(pid) = strip.app_pid {
+                    let _ = self.set_strip_app_process(&strip.id, Some(pid));
+                }
+            }
+        }
+
+        // 3. Re-sync APO Direct Mic Injection routing & echo exclusion
+        self.sync_apo_routing(mixer_cfg, apo_cfg);
+
+        // 4. Re-attach isolated DJ headphone CUE device if configured
+        if let Some(ref cue_dev) = dj_cfg.cue_device_id {
+            let _ = self.set_cue_output_device(Some(cue_dev.clone()));
+        }
     }
 
     /// Registers a Tauri `Channel` to receive ~45 FPS real-time VU meter snapshots.

@@ -826,6 +826,21 @@ impl Default for ApoConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct ApoDiagnosticsInfo {
+    pub installed_dll_path: String,
+    pub dll_installed: bool,
+    pub dll_build_status: String,
+    pub shared_mem_path: String,
+    pub shared_mem_ready: bool,
+    pub frames_processed: u64,
+    pub apo_heartbeat_ms: u64,
+    pub app_heartbeat_ms: u64,
+    pub debug_log_path: String,
+    pub last_log_line: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ApoStatusSnapshot {
     pub dll_available: bool,
     pub shared_mem_global: bool,
@@ -835,6 +850,7 @@ pub struct ApoStatusSnapshot {
     pub any_installed: bool,
     pub config: ApoConfig,
     pub microphones: Vec<ApoMicInfo>,
+    pub diagnostics: ApoDiagnosticsInfo,
 }
 
 // -----------------------------------------------------------------------------

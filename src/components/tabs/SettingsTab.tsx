@@ -3,9 +3,12 @@ import {
   AlertTriangle,
   Cable,
   CheckCircle2,
+  ChevronDown,
+  ChevronRight,
   Cpu,
   Download,
   ExternalLink,
+  FileText,
   FolderCog,
   HardDrive,
   Keyboard,
@@ -100,6 +103,7 @@ export const SettingsTab: React.FC = () => {
   const installApoMicrophone = useAppStore((s) => s.installApoMicrophone);
   const uninstallApoMicrophone = useAppStore((s) => s.uninstallApoMicrophone);
   const setApoMode = useAppStore((s) => s.setApoMode);
+  const openApoDebugLog = useAppStore((s) => s.openApoDebugLog);
   const openVbCablePage = useAppStore((s) => s.openVbCablePage);
   const updateDjConfig = useAppStore((s) => s.updateDjConfig);
 
@@ -107,6 +111,7 @@ export const SettingsTab: React.FC = () => {
   const [selectedApoMode, setSelectedApoMode] =
     useState<ApoInjectionMode>("mixAdditive");
   const [capturingBinding, setCapturingBinding] = useState<string | null>(null);
+  const [apoDiagOpen, setApoDiagOpen] = useState<boolean>(false);
 
   useEffect(() => {
     void checkBinaries();
@@ -462,6 +467,158 @@ export const SettingsTab: React.FC = () => {
                 <ExternalLink className="w-3 h-3 text-ink-muted" />
               </button>
             </div>
+
+            {/* Expandable APO Diagnostics Drawer */}
+            <div className="rounded-[3px] bg-well border border-chassis-700 overflow-hidden">
+              <button
+                type="button"
+                onClick={() => setApoDiagOpen((prev) => !prev)}
+                aria-expanded={apoDiagOpen}
+                className="w-full px-3 py-2 flex items-center justify-between text-left hover:bg-chassis-800/50 transition-colors duration-75"
+              >
+                <div className="flex items-center gap-2">
+                  {apoDiagOpen ? (
+                    <ChevronDown className="w-3.5 h-3.5 text-ink-muted" />
+                  ) : (
+                    <ChevronRight className="w-3.5 h-3.5 text-ink-muted" />
+                  )}
+                  <span className="text-[10px] font-mono uppercase tracking-[0.08em] text-ink-secondary font-semibold">
+                    Diagnóstico APO
+                  </span>
+                </div>
+                <div className="flex items-center gap-2 text-[10px] font-mono tabular-nums">
+                  <span
+                    className={
+                      apoStatus?.diagnostics.sharedMemReady
+                        ? "text-signal-green"
+                        : "text-signal-amber"
+                    }
+                  >
+                    SHM:{" "}
+                    {apoStatus?.diagnostics.sharedMemReady
+                      ? "OK"
+                      : "INDISPONÍVEL"}
+                  </span>
+                  <span className="text-chassis-600">|</span>
+                  <span className="text-ink-muted">
+                    FRAMES:{" "}
+                    {(
+                      apoStatus?.diagnostics.framesProcessed ?? 0
+                    ).toLocaleString("pt-BR")}
+                  </span>
+                </div>
+              </button>
+
+              {apoDiagOpen && (
+                <div className="px-3 pb-3 pt-2 border-t border-chassis-700 space-y-2 text-[11px]">
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                    <div className="p-2 rounded-[2px] bg-chassis-950 border border-chassis-700">
+                      <span className="text-[9px] font-mono uppercase tracking-[0.08em] text-ink-muted block">
+                        DLL Instalada (Session 0)
+                      </span>
+                      <p className="font-mono text-[10.5px] text-ink-primary break-all mt-0.5">
+                        {apoStatus?.diagnostics.installedDllPath ??
+                          "C:\\ProgramData\\OpenSound\\bin\\OpenSoundAPO.dll"}
+                      </p>
+                      <span
+                        className={`inline-block mt-1 text-[9px] font-mono uppercase px-1.5 py-0.5 rounded-[2px] border ${
+                          apoStatus?.diagnostics.dllInstalled
+                            ? "border-signal-green/40 text-signal-green bg-signal-green/10"
+                            : "border-chassis-700 text-ink-muted bg-chassis-900"
+                        }`}
+                      >
+                        {apoStatus?.diagnostics.dllInstalled
+                          ? "Instalada"
+                          : "Aguardando ativação"}
+                      </span>
+                    </div>
+
+                    <div className="p-2 rounded-[2px] bg-chassis-950 border border-chassis-700">
+                      <span className="text-[9px] font-mono uppercase tracking-[0.08em] text-ink-muted block">
+                        Compilação / Assinatura
+                      </span>
+                      <p className="font-mono text-[10.5px] text-ink-primary mt-0.5">
+                        {apoStatus?.diagnostics.dllBuildStatus ??
+                          "Verificando..."}
+                      </p>
+                      <p className="font-mono text-[9.5px] tabular-nums text-ink-muted mt-1">
+                        Frames APO:{" "}
+                        <span className="text-ink-primary">
+                          {(
+                            apoStatus?.diagnostics.framesProcessed ?? 0
+                          ).toLocaleString("pt-BR")}
+                        </span>{" "}
+                        · HB APO:{" "}
+                        <span className="text-ink-primary">
+                          {apoStatus?.diagnostics.apoHeartbeatMs
+                            ? `${apoStatus.diagnostics.apoHeartbeatMs} ms`
+                            : "0"}
+                        </span>
+                      </p>
+                    </div>
+                  </div>
+
+                  <div className="p-2 rounded-[2px] bg-chassis-950 border border-chassis-700 flex flex-wrap items-center justify-between gap-2">
+                    <div className="min-w-0">
+                      <span className="text-[9px] font-mono uppercase tracking-[0.08em] text-ink-muted block">
+                        Memória Compartilhada (apo_bridge.shm)
+                      </span>
+                      <p className="font-mono text-[10.5px] text-ink-primary break-all mt-0.5">
+                        {apoStatus?.diagnostics.sharedMemPath ??
+                          "C:\\ProgramData\\OpenSound\\apo_bridge.shm"}
+                      </p>
+                    </div>
+                    <span
+                      className={`text-[9px] font-mono uppercase px-1.5 py-0.5 rounded-[2px] border shrink-0 ${
+                        apoStatus?.diagnostics.sharedMemReady
+                          ? "border-signal-green/40 text-signal-green bg-signal-green/10"
+                          : "border-signal-red/50 text-signal-red bg-signal-red/10"
+                      }`}
+                    >
+                      {apoStatus?.diagnostics.sharedMemReady
+                        ? "Mapeada (Session 0/1)"
+                        : "Não mapeada"}
+                    </span>
+                  </div>
+
+                  {apoStatus?.diagnostics.lastLogLine && (
+                    <div className="p-2 rounded-[2px] bg-chassis-950 border border-chassis-700">
+                      <span className="text-[9px] font-mono uppercase tracking-[0.08em] text-ink-muted block">
+                        Último Registro (apo_debug.log)
+                      </span>
+                      <p className="font-mono text-[10px] text-ink-secondary break-all mt-0.5">
+                        {apoStatus.diagnostics.lastLogLine}
+                      </p>
+                    </div>
+                  )}
+
+                  <div className="flex items-center justify-between gap-2 pt-0.5">
+                    <span className="text-[9.5px] font-mono text-ink-muted truncate">
+                      {apoStatus?.diagnostics.debugLogPath ??
+                        "C:\\ProgramData\\OpenSound\\apo_debug.log"}
+                    </span>
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => void refreshApoStatus()}
+                        className="flex items-center gap-1 px-2 py-1 rounded-[2px] bg-chassis-800 hover:bg-chassis-700 border border-chassis-600 text-[10px] text-ink-secondary hover:text-ink-primary"
+                      >
+                        <RefreshCw className="w-3 h-3" />
+                        <span>Atualizar</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void openApoDebugLog()}
+                        className="flex items-center gap-1 px-2.5 py-1 rounded-[2px] bg-chassis-800 hover:bg-chassis-700 border border-chassis-600 text-[10px] font-medium text-ink-primary"
+                      >
+                        <FileText className="w-3 h-3 text-signal-amber" />
+                        <span>Abrir Log</span>
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              )}
+            </div>
           </div>
         </section>
 
@@ -769,7 +926,7 @@ export const SettingsTab: React.FC = () => {
         <div className="px-3.5 py-2.5 rounded-[4px] bg-chassis-950 border border-chassis-700/70 flex flex-wrap items-center justify-between gap-3 text-[11px] font-mono text-ink-muted">
           <div className="flex items-center gap-2">
             <ShieldCheck className="w-3.5 h-3.5 text-signal-amber" />
-            <span>OpenSound v0.3.0 (Fase 3) | dev.opensound.app</span>
+            <span>OpenSound v0.3.1 (Fase 3) | dev.opensound.app</span>
           </div>
           <span>Licença MIT</span>
         </div>

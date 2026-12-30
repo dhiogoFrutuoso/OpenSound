@@ -61,6 +61,7 @@ interface AppStoreState {
   setDownloadModalOpen: (open: boolean) => void;
   setItemsFromEvent: (items: SoundItem[]) => void;
   setVoiceStateFromEvent: (voiceState: VoiceStateEvent) => void;
+  setMixerFromEvent: (mixer: MixerConfig) => void;
   pushToast: (kind: ToastMessage["kind"], text: string) => void;
   dismissToast: (id: string) => void;
 
@@ -123,6 +124,7 @@ interface AppStoreState {
   ) => Promise<void>;
   uninstallApoMicrophone: (endpointId: string) => Promise<void>;
   setApoMode: (mode: ApoInjectionMode, enabled: boolean) => Promise<void>;
+  openApoDebugLog: () => Promise<void>;
 
   // Phase 3 Block A: DJ & MIDI actions
   loadTrackToDeck: (
@@ -188,6 +190,22 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     get().syncDeckHotCuesFromLibrary(items);
   },
   setVoiceStateFromEvent: (voiceState) => set({ voiceState }),
+  setMixerFromEvent: (mixer) =>
+    set((state) => {
+      const a1 = mixer.masters.find((m) => m.id === "A1");
+      const a1Name = a1?.deviceName ?? state.activeDeviceName;
+      return {
+        mixer,
+        activeDeviceName: a1Name,
+        config: state.config
+          ? {
+              ...state.config,
+              mixer,
+              outputDevice: a1Name,
+            }
+          : state.config,
+      };
+    }),
 
   pushToast: (kind, text) => {
     const id = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
@@ -279,13 +297,19 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   setOutputDevice: async (deviceName) => {
     try {
       const resolved = await tauriApi.setOutputDevice(deviceName);
+      const mixer = await tauriApi.getMixerState().catch(() => get().mixer);
       set((state) => ({
         activeDeviceName: resolved,
+        mixer,
         config: state.config
-          ? { ...state.config, outputDevice: resolved }
+          ? {
+              ...state.config,
+              outputDevice: resolved,
+              mixer: mixer ?? state.config.mixer,
+            }
           : state.config,
       }));
-      get().pushToast("success", `Saída alterada para ${resolved}`);
+      get().pushToast("success", `Saída principal (A1) alterada para ${resolved}`);
     } catch (err) {
       get().pushToast("error", `Erro ao trocar dispositivo: ${String(err)}`);
     }
@@ -746,11 +770,12 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       }));
       get().pushToast(
         "success",
-        `Injeção Direta APO ativada em "${friendlyName}". Sem necessidade de VB-CABLE!`
+        `Injeção Direta APO validada e ativa em "${friendlyName}"!`
       );
     } catch (err) {
       set({ apoBusy: false });
       get().pushToast("error", `Falha ao ativar APO: ${String(err)}`);
+      void get().refreshApoStatus();
     }
   },
 
@@ -793,6 +818,17 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       get().pushToast(
         "error",
         `Erro ao alterar modo de injeção APO: ${String(err)}`
+      );
+    }
+  },
+
+  openApoDebugLog: async () => {
+    try {
+      await tauriApi.openApoDebugLog();
+    } catch (err) {
+      get().pushToast(
+        "error",
+        `Erro ao abrir log de diagnóstico APO: ${String(err)}`
       );
     }
   },

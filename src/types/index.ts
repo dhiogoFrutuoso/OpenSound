@@ -282,6 +282,19 @@ export interface ApoConfig {
   targetEndpointName: string | null;
 }
 
+export interface ApoDiagnosticsInfo {
+  installedDllPath: string;
+  dllInstalled: boolean;
+  dllBuildStatus: string;
+  sharedMemPath: string;
+  sharedMemReady: boolean;
+  framesProcessed: number;
+  apoHeartbeatMs: number;
+  appHeartbeatMs: number;
+  debugLogPath: string;
+  lastLogLine: string | null;
+}
+
 export interface ApoStatusSnapshot {
   dllAvailable: boolean;
   sharedMemGlobal: boolean;
@@ -291,6 +304,7 @@ export interface ApoStatusSnapshot {
   anyInstalled: boolean;
   config: ApoConfig;
   microphones: ApoMicInfo[];
+  diagnostics: ApoDiagnosticsInfo;
 }
 
 // -----------------------------------------------------------------------------

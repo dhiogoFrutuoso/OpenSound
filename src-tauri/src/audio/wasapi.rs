@@ -19,10 +19,15 @@ pub const DEFAULT_DEVICE_SENTINEL: &str = "default";
 /// Dropping this handle signals the thread to stop cleanly without blocking the real-time mixer.
 pub struct WasapiStreamHandle {
     stop: Arc<AtomicBool>,
+    reconnect: Arc<AtomicBool>,
     join: Option<JoinHandle<()>>,
 }
 
 impl WasapiStreamHandle {
+    pub fn trigger_reconnect(&self) {
+        self.reconnect.store(true, Ordering::Release);
+    }
+
     pub fn stop(mut self) {
         self.stop.store(true, Ordering::Release);
         if let Some(handle) = self.join.take() {
@@ -90,7 +95,7 @@ mod win_impl {
     use std::mem::{size_of, ManuallyDrop};
     use std::ptr;
     use std::sync::{Condvar, Mutex};
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use windows::core::{implement, Interface, GUID, HRESULT, PCWSTR, PROPVARIANT, PWSTR};
     use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
@@ -101,12 +106,14 @@ mod win_impl {
         IActivateAudioInterfaceCompletionHandler, IActivateAudioInterfaceCompletionHandler_Impl,
         IAudioCaptureClient, IAudioClient, IAudioRenderClient, IAudioSessionControl2,
         IAudioSessionManager2, IMMDevice, IMMDeviceEnumerator, MMDeviceEnumerator,
-        AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
-        AUDCLNT_STREAMFLAGS_LOOPBACK, AUDIOCLIENT_ACTIVATION_PARAMS,
-        AUDIOCLIENT_ACTIVATION_PARAMS_0, AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK,
-        AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS, DEVICE_STATE_ACTIVE,
-        PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE, VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK,
-        WAVEFORMATEX, WAVEFORMATEXTENSIBLE, WAVE_FORMAT_PCM,
+        AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_E_CPUUSAGE_EXCEEDED, AUDCLNT_E_DEVICE_IN_USE,
+        AUDCLNT_E_DEVICE_INVALIDATED, AUDCLNT_E_ENDPOINT_CREATE_FAILED, AUDCLNT_E_NOT_INITIALIZED,
+        AUDCLNT_E_RESOURCES_INVALIDATED, AUDCLNT_E_SERVICE_NOT_RUNNING, AUDCLNT_SHAREMODE_SHARED,
+        AUDCLNT_STREAMFLAGS_EVENTCALLBACK, AUDCLNT_STREAMFLAGS_LOOPBACK,
+        AUDIOCLIENT_ACTIVATION_PARAMS, AUDIOCLIENT_ACTIVATION_PARAMS_0,
+        AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK, AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS,
+        DEVICE_STATE_ACTIVE, PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE,
+        VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK, WAVEFORMATEX, WAVEFORMATEXTENSIBLE, WAVE_FORMAT_PCM,
     };
     use windows::Win32::Media::KernelStreaming::{
         KSDATAFORMAT_SUBTYPE_PCM, WAVE_FORMAT_EXTENSIBLE,
@@ -119,9 +126,9 @@ mod win_impl {
         COINIT_MULTITHREADED, STGM_READ,
     };
     use windows::Win32::System::Threading::{
-        CreateEventW, GetCurrentThread, OpenProcess, QueryFullProcessImageNameW, SetThreadPriority,
-        WaitForSingleObject, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
-        THREAD_PRIORITY_TIME_CRITICAL,
+        CreateEventW, GetCurrentThread, GetExitCodeProcess, OpenProcess,
+        QueryFullProcessImageNameW, SetThreadPriority, WaitForSingleObject, PROCESS_NAME_WIN32,
+        PROCESS_QUERY_LIMITED_INFORMATION, THREAD_PRIORITY_TIME_CRITICAL,
     };
     use windows_core::imp as win_imp;
 
@@ -130,6 +137,50 @@ mod win_impl {
     const WAIT_TIMEOUT_MS: u32 = 50;
     const DRIFT_HIGH_WATER_SAMPLES: usize = 2048 * TARGET_CHANNELS;
     const DRIFT_TARGET_SAMPLES: usize = 512 * TARGET_CHANNELS;
+    const RECONNECT_BACKOFF_MS: [u64; 3] = [250, 500, 1_000];
+    const STILL_ACTIVE_EXIT_CODE: u32 = 259;
+
+    /// Identifies transient/recoverable WASAPI errors (Audiosrv restart, endpoint invalidated,
+    /// USB DAC/mic hot-swap, format change).
+    fn is_recoverable_wasapi_error(hr: HRESULT) -> bool {
+        const RPC_S_SERVER_UNAVAILABLE: HRESULT = HRESULT(0x8007_06BA_u32 as i32);
+        const RPC_E_DISCONNECTED: HRESULT = HRESULT(0x8001_0108_u32 as i32);
+        matches!(
+            hr,
+            AUDCLNT_E_DEVICE_INVALIDATED
+                | AUDCLNT_E_SERVICE_NOT_RUNNING
+                | AUDCLNT_E_ENDPOINT_CREATE_FAILED
+                | AUDCLNT_E_RESOURCES_INVALIDATED
+                | AUDCLNT_E_NOT_INITIALIZED
+                | AUDCLNT_E_CPUUSAGE_EXCEEDED
+                | AUDCLNT_E_DEVICE_IN_USE
+                | RPC_S_SERVER_UNAVAILABLE
+                | RPC_E_DISCONNECTED
+        ) || hr.is_err()
+    }
+
+    /// Sleeps up to `duration_ms` while waking within <=25ms if `stop` is signaled.
+    fn sleep_interruptible(stop: &AtomicBool, duration_ms: u64) {
+        let mut remaining = duration_ms;
+        while remaining > 0 && !stop.load(Ordering::Acquire) {
+            let step = remaining.min(25);
+            thread::sleep(Duration::from_millis(step));
+            remaining = remaining.saturating_sub(step);
+        }
+    }
+
+    fn is_process_alive(pid: u32) -> bool {
+        let Ok(handle) = (unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) })
+        else {
+            return false;
+        };
+        let mut code = 0u32;
+        let ok = unsafe { GetExitCodeProcess(handle, &mut code) }.is_ok();
+        unsafe {
+            let _ = CloseHandle(handle);
+        }
+        ok && code == STILL_ACTIVE_EXIT_CODE
+    }
 
     /// RAII COM multithreaded initializer per OS thread.
     struct ComGuard {
@@ -170,6 +221,7 @@ mod win_impl {
     enum SampleEncoding {
         Float32,
         Pcm16,
+        Pcm24Packed,
         Pcm24In32,
         Pcm32,
     }
@@ -198,6 +250,7 @@ mod win_impl {
         } else if tag == WAVE_FORMAT_PCM {
             match bits {
                 16 => SampleEncoding::Pcm16,
+                24 => SampleEncoding::Pcm24Packed,
                 32 => SampleEncoding::Pcm32,
                 _ => {
                     return Err(AppError::Audio(format!(
@@ -214,6 +267,7 @@ mod win_impl {
             } else if subformat == KSDATAFORMAT_SUBTYPE_PCM {
                 match (bits, valid_bits) {
                     (16, _) => SampleEncoding::Pcm16,
+                    (24, _) => SampleEncoding::Pcm24Packed,
                     (32, 24) => SampleEncoding::Pcm24In32,
                     (32, _) => SampleEncoding::Pcm32,
                     _ => {
@@ -537,6 +591,24 @@ mod win_impl {
                         dst[f * 2 + 1] = r;
                     }
                 }
+                SampleEncoding::Pcm24Packed => {
+                    const INV_I24: f32 = 1.0 / 8_388_608.0;
+                    let src = std::slice::from_raw_parts(raw_ptr, max_frames * ch * 3);
+                    let read_s24 = |byte_idx: usize| -> f32 {
+                        let b0 = i32::from(src[byte_idx]);
+                        let b1 = i32::from(src[byte_idx + 1]) << 8;
+                        let b2 = i32::from(src[byte_idx + 2]) << 16;
+                        let signed = ((b0 | b1 | b2) << 8) >> 8;
+                        (signed as f32) * INV_I24
+                    };
+                    for f in 0..max_frames {
+                        let base = f * ch * 3;
+                        let l = read_s24(base);
+                        let r = if ch > 1 { read_s24(base + 3) } else { l };
+                        dst[f * 2] = l;
+                        dst[f * 2 + 1] = r;
+                    }
+                }
                 SampleEncoding::Pcm24In32 | SampleEncoding::Pcm32 => {
                     const INV_I32: f32 = 1.0 / 2_147_483_648.0;
                     let src = std::slice::from_raw_parts(raw_ptr as *const i32, max_frames * ch);
@@ -605,6 +677,27 @@ mod win_impl {
                         }
                     }
                 }
+                SampleEncoding::Pcm24Packed => {
+                    let dst = std::slice::from_raw_parts_mut(dst_ptr, frames * ch * 3);
+                    dst.fill(0);
+                    let write_s24 = |buf: &mut [u8], byte_idx: usize, sample: f32| {
+                        let v = (sample.clamp(-1.0, 1.0) * 8_388_607.0) as i32;
+                        buf[byte_idx] = (v & 0xFF) as u8;
+                        buf[byte_idx + 1] = ((v >> 8) & 0xFF) as u8;
+                        buf[byte_idx + 2] = ((v >> 16) & 0xFF) as u8;
+                    };
+                    for f in 0..frames {
+                        let l = src_stereo.get(f * 2).copied().unwrap_or(0.0);
+                        let r = src_stereo.get(f * 2 + 1).copied().unwrap_or(0.0);
+                        let base = f * ch * 3;
+                        if ch == 1 {
+                            write_s24(dst, base, (l + r) * 0.5);
+                        } else {
+                            write_s24(dst, base, l);
+                            write_s24(dst, base + 3, r);
+                        }
+                    }
+                }
                 SampleEncoding::Pcm24In32 | SampleEncoding::Pcm32 => {
                     let dst = std::slice::from_raw_parts_mut(dst_ptr as *mut i32, frames * ch);
                     dst.fill(0);
@@ -628,105 +721,195 @@ mod win_impl {
         }
     }
 
+    struct CaptureStreamResources {
+        audio_client: IAudioClient,
+        capture_client: IAudioCaptureClient,
+        event: HANDLE,
+        parsed: ParsedWaveFormat,
+        resampler: StreamingStereoResampler,
+    }
+
+    fn open_capture_stream(device_id: &str) -> AppResult<CaptureStreamResources> {
+        let enumerator: IMMDeviceEnumerator =
+            unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }.map_err(|e| {
+                AppError::Audio(format!("Falha ao iniciar IMMDeviceEnumerator: {e}"))
+            })?;
+        let device = resolve_device_by_id_or_name(&enumerator, eCapture, Some(device_id))?;
+        let audio_client: IAudioClient = unsafe { device.Activate(CLSCTX_ALL, None) }.map_err(|e| {
+            AppError::Audio(format!("Falha ao ativar IAudioClient de captura: {e}"))
+        })?;
+
+        let mix_format_ptr = unsafe { audio_client.GetMixFormat() }.map_err(|e| {
+            AppError::Audio(format!("Falha ao ler MixFormat da entrada: {e}"))
+        })?;
+
+        let parsed = parse_wave_format(mix_format_ptr);
+        let init_res = unsafe {
+            audio_client.Initialize(
+                AUDCLNT_SHAREMODE_SHARED,
+                AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+                WASAPI_BUFFER_DURATION_HNS,
+                0,
+                mix_format_ptr,
+                None,
+            )
+        };
+        unsafe {
+            CoTaskMemFree(Some(mix_format_ptr as *const c_void));
+        }
+        let parsed = parsed?;
+        init_res.map_err(|e| AppError::Audio(format!("Falha ao inicializar WASAPI Capture: {e}")))?;
+
+        let event = unsafe { CreateEventW(None, false, false, None) }.map_err(|e| {
+            AppError::Audio(format!("Falha ao criar evento WASAPI Capture: {e}"))
+        })?;
+        if let Err(e) = unsafe { audio_client.SetEventHandle(event) } {
+            unsafe {
+                let _ = CloseHandle(event);
+            }
+            return Err(AppError::Audio(format!(
+                "Falha ao configurar evento WASAPI Capture: {e}"
+            )));
+        }
+
+        let capture_client: IAudioCaptureClient =
+            unsafe { audio_client.GetService() }.map_err(|e| {
+                unsafe {
+                    let _ = CloseHandle(event);
+                }
+                AppError::Audio(format!("Falha ao obter IAudioCaptureClient: {e}"))
+            })?;
+
+        let resampler = StreamingStereoResampler::new(parsed.sample_rate, TARGET_SAMPLE_RATE)?;
+
+        unsafe { audio_client.Start() }.map_err(|e| {
+            unsafe {
+                let _ = CloseHandle(event);
+            }
+            AppError::Audio(format!("Falha ao iniciar captura WASAPI: {e}"))
+        })?;
+
+        Ok(CaptureStreamResources {
+            audio_client,
+            capture_client,
+            event,
+            parsed,
+            resampler,
+        })
+    }
+
+    /// Briefly opens `device_id` in shared-mode WASAPI Capture for up to `max_duration`
+    /// to verify that `audiodg.exe` accepts the endpoint and (when `check_ready` is provided)
+    /// that `OpenSoundAPO.dll` is processing live frames.
+    pub fn probe_microphone_capture<F>(
+        device_id: &str,
+        max_duration: Duration,
+        check_ready: F,
+    ) -> AppResult<u64>
+    where
+        F: Fn() -> bool,
+    {
+        let _com = ComGuard::new()?;
+
+        // Audiosrv may still be bringing endpoints online right after restart: retry opening up to ~2.5s
+        let open_deadline = Instant::now() + Duration::from_millis(2_500);
+        let resources = loop {
+            match open_capture_stream(device_id) {
+                Ok(res) => break res,
+                Err(err) => {
+                    if Instant::now() >= open_deadline {
+                        return Err(err);
+                    }
+                    thread::sleep(Duration::from_millis(200));
+                }
+            }
+        };
+
+        let CaptureStreamResources {
+            audio_client,
+            capture_client,
+            event,
+            ..
+        } = resources;
+
+        let deadline = Instant::now() + max_duration;
+        let mut total_frames: u64 = 0;
+        let mut capture_err: Option<AppError> = None;
+
+        while Instant::now() < deadline {
+            if check_ready() {
+                break;
+            }
+            let _ = unsafe { WaitForSingleObject(event, 40) };
+            loop {
+                let packet_len = match unsafe { capture_client.GetNextPacketSize() } {
+                    Ok(n) => n,
+                    Err(e) => {
+                        capture_err = Some(AppError::Audio(format!(
+                            "Falha durante leitura de captura WASAPI no auto-teste: {e}"
+                        )));
+                        break;
+                    }
+                };
+                if packet_len == 0 {
+                    break;
+                }
+                let mut data_ptr: *mut u8 = ptr::null_mut();
+                let mut num_frames: u32 = 0;
+                let mut flags: u32 = 0;
+                if let Err(e) = unsafe {
+                    capture_client.GetBuffer(
+                        &mut data_ptr,
+                        &mut num_frames,
+                        &mut flags,
+                        None,
+                        None,
+                    )
+                } {
+                    capture_err = Some(AppError::Audio(format!(
+                        "GetBuffer falhou no auto-teste WASAPI: {e}"
+                    )));
+                    break;
+                }
+                total_frames = total_frames.saturating_add(u64::from(num_frames));
+                let _ = unsafe { capture_client.ReleaseBuffer(num_frames) };
+            }
+            if capture_err.is_some() || check_ready() {
+                break;
+            }
+        }
+
+        unsafe {
+            let _ = audio_client.Stop();
+            let _ = CloseHandle(event);
+        }
+
+        if let Some(err) = capture_err {
+            return Err(err);
+        }
+        Ok(total_frames)
+    }
+
     /// Spawns a dedicated low-latency WASAPI Hardware Capture thread (`eCapture`)
-    /// pushing resampled 48 kHz f32 stereo audio into `prod`.
+    /// pushing resampled 48 kHz f32 stereo audio into `prod`, with automatic recovery
+    /// on `AUDCLNT_E_DEVICE_INVALIDATED`, `AUDCLNT_E_SERVICE_NOT_RUNNING`, and
+    /// `AUDCLNT_E_ENDPOINT_CREATE_FAILED`.
     pub fn spawn_wasapi_capture(
         device_id: String,
         mut prod: HeapProd<f32>,
     ) -> AppResult<WasapiStreamHandle> {
         let stop = Arc::new(AtomicBool::new(false));
         let stop_thread = Arc::clone(&stop);
+        let reconnect = Arc::new(AtomicBool::new(false));
+        let reconnect_thread = Arc::clone(&reconnect);
         let (init_tx, init_rx) = std::sync::mpsc::channel::<AppResult<()>>();
 
         let join = thread::Builder::new()
             .name("opensound-wasapi-capture".to_string())
             .spawn(move || {
                 let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL) };
-
-                let setup = (|| -> AppResult<(
-                    ComGuard,
-                    IAudioClient,
-                    IAudioCaptureClient,
-                    HANDLE,
-                    ParsedWaveFormat,
-                    StreamingStereoResampler,
-                )> {
-                    let com = ComGuard::new()?;
-                    let enumerator: IMMDeviceEnumerator =
-                        unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }.map_err(
-                            |e| AppError::Audio(format!("Falha ao iniciar IMMDeviceEnumerator: {e}")),
-                        )?;
-                    let device =
-                        resolve_device_by_id_or_name(&enumerator, eCapture, Some(&device_id))?;
-                    let audio_client: IAudioClient =
-                        unsafe { device.Activate(CLSCTX_ALL, None) }.map_err(|e| {
-                            AppError::Audio(format!("Falha ao ativar IAudioClient de captura: {e}"))
-                        })?;
-
-                    let mix_format_ptr = unsafe { audio_client.GetMixFormat() }.map_err(|e| {
-                        AppError::Audio(format!("Falha ao ler MixFormat da entrada: {e}"))
-                    })?;
-
-                    let parsed = parse_wave_format(mix_format_ptr);
-                    let init_res = unsafe {
-                        audio_client.Initialize(
-                            AUDCLNT_SHAREMODE_SHARED,
-                            AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
-                            WASAPI_BUFFER_DURATION_HNS,
-                            0,
-                            mix_format_ptr,
-                            None,
-                        )
-                    };
-                    unsafe {
-                        CoTaskMemFree(Some(mix_format_ptr as *const c_void));
-                    }
-                    let parsed = parsed?;
-                    init_res.map_err(|e| {
-                        AppError::Audio(format!("Falha ao inicializar WASAPI Capture: {e}"))
-                    })?;
-
-                    let event = unsafe { CreateEventW(None, false, false, None) }.map_err(|e| {
-                        AppError::Audio(format!("Falha ao criar evento WASAPI Capture: {e}"))
-                    })?;
-                    if let Err(e) = unsafe { audio_client.SetEventHandle(event) } {
-                        unsafe {
-                            let _ = CloseHandle(event);
-                        }
-                        return Err(AppError::Audio(format!(
-                            "Falha ao configurar evento WASAPI Capture: {e}"
-                        )));
-                    }
-
-                    let capture_client: IAudioCaptureClient =
-                        unsafe { audio_client.GetService() }.map_err(|e| {
-                            unsafe {
-                                let _ = CloseHandle(event);
-                            }
-                            AppError::Audio(format!(
-                                "Falha ao obter IAudioCaptureClient: {e}"
-                            ))
-                        })?;
-
-                    let resampler =
-                        StreamingStereoResampler::new(parsed.sample_rate, TARGET_SAMPLE_RATE)?;
-
-                    unsafe { audio_client.Start() }.map_err(|e| {
-                        unsafe {
-                            let _ = CloseHandle(event);
-                        }
-                        AppError::Audio(format!("Falha ao iniciar captura WASAPI: {e}"))
-                    })?;
-
-                    Ok((com, audio_client, capture_client, event, parsed, resampler))
-                })();
-
-                let (_com, audio_client, capture_client, event, parsed, mut resampler) = match setup
-                {
-                    Ok(resources) => {
-                        let _ = init_tx.send(Ok(()));
-                        resources
-                    }
+                let _com = match ComGuard::new() {
+                    Ok(c) => c,
                     Err(err) => {
                         let _ = init_tx.send(Err(err));
                         return;
@@ -735,72 +918,142 @@ mod win_impl {
 
                 // Pre-allocated conversion buffer (never grows inside capture loop)
                 let mut stereo_scratch = vec![0.0_f32; 16_384 * TARGET_CHANNELS];
+                let mut first_attempt = true;
+                let mut backoff_idx = 0usize;
 
                 while !stop_thread.load(Ordering::Acquire) {
-                    let _ = unsafe { WaitForSingleObject(event, WAIT_TIMEOUT_MS) };
-                    if stop_thread.load(Ordering::Acquire) {
-                        break;
-                    }
+                    reconnect_thread.store(false, Ordering::Release);
+                    let resources = match open_capture_stream(&device_id) {
+                        Ok(res) => {
+                            if first_attempt {
+                                let _ = init_tx.send(Ok(()));
+                                first_attempt = false;
+                            }
+                            backoff_idx = 0;
+                            res
+                        }
+                        Err(err) => {
+                            if first_attempt {
+                                let _ = init_tx.send(Err(err));
+                                return;
+                            }
+                            let delay =
+                                RECONNECT_BACKOFF_MS[backoff_idx.min(RECONNECT_BACKOFF_MS.len() - 1)];
+                            backoff_idx = (backoff_idx + 1).min(RECONNECT_BACKOFF_MS.len() - 1);
+                            sleep_interruptible(&stop_thread, delay);
+                            continue;
+                        }
+                    };
 
-                    loop {
-                        let packet_len = match unsafe { capture_client.GetNextPacketSize() } {
-                            Ok(n) => n,
-                            Err(_) => {
-                                stop_thread.store(true, Ordering::Release);
+                    let CaptureStreamResources {
+                        audio_client,
+                        capture_client,
+                        event,
+                        parsed,
+                        mut resampler,
+                    } = resources;
+
+                    let mut need_reconnect = false;
+                    while !stop_thread.load(Ordering::Acquire) {
+                        if reconnect_thread.swap(false, Ordering::AcqRel) {
+                            need_reconnect = true;
+                            break;
+                        }
+
+                        let _ = unsafe { WaitForSingleObject(event, WAIT_TIMEOUT_MS) };
+                        if stop_thread.load(Ordering::Acquire) {
+                            break;
+                        }
+                        if reconnect_thread.swap(false, Ordering::AcqRel) {
+                            need_reconnect = true;
+                            break;
+                        }
+
+                        loop {
+                            let packet_len = match unsafe { capture_client.GetNextPacketSize() } {
+                                Ok(n) => n,
+                                Err(e) => {
+                                    if is_recoverable_wasapi_error(e.code()) {
+                                        need_reconnect = true;
+                                    } else {
+                                        stop_thread.store(true, Ordering::Release);
+                                    }
+                                    break;
+                                }
+                            };
+                            if packet_len == 0 {
                                 break;
                             }
-                        };
-                        if packet_len == 0 {
+
+                            let mut data_ptr: *mut u8 = ptr::null_mut();
+                            let mut num_frames: u32 = 0;
+                            let mut flags: u32 = 0;
+
+                            if let Err(e) = unsafe {
+                                capture_client.GetBuffer(
+                                    &mut data_ptr,
+                                    &mut num_frames,
+                                    &mut flags,
+                                    None,
+                                    None,
+                                )
+                            } {
+                                if is_recoverable_wasapi_error(e.code()) {
+                                    need_reconnect = true;
+                                }
+                                break;
+                            }
+
+                            let frames = num_frames as usize;
+                            let sample_count =
+                                if (flags & (AUDCLNT_BUFFERFLAGS_SILENT.0 as u32)) != 0
+                                    || data_ptr.is_null()
+                                {
+                                    let n = (frames * TARGET_CHANNELS).min(stereo_scratch.len());
+                                    stereo_scratch[..n].fill(0.0);
+                                    n
+                                } else {
+                                    decode_capture_to_stereo_f32(
+                                        data_ptr,
+                                        frames,
+                                        parsed,
+                                        &mut stereo_scratch,
+                                    )
+                                };
+
+                            if let Err(e) = unsafe { capture_client.ReleaseBuffer(num_frames) } {
+                                if is_recoverable_wasapi_error(e.code()) {
+                                    need_reconnect = true;
+                                    break;
+                                }
+                            }
+
+                            if sample_count > 0 {
+                                resampler.process_interleaved(
+                                    &stereo_scratch[..sample_count],
+                                    |chunk| {
+                                        let _ = prod.push_slice(chunk);
+                                    },
+                                );
+                            }
+                        }
+
+                        if need_reconnect {
                             break;
-                        }
-
-                        let mut data_ptr: *mut u8 = ptr::null_mut();
-                        let mut num_frames: u32 = 0;
-                        let mut flags: u32 = 0;
-
-                        if unsafe {
-                            capture_client.GetBuffer(
-                                &mut data_ptr,
-                                &mut num_frames,
-                                &mut flags,
-                                None,
-                                None,
-                            )
-                        }
-                        .is_err()
-                        {
-                            break;
-                        }
-
-                        let frames = num_frames as usize;
-                        let sample_count = if (flags & (AUDCLNT_BUFFERFLAGS_SILENT.0 as u32)) != 0
-                            || data_ptr.is_null()
-                        {
-                            let n = (frames * TARGET_CHANNELS).min(stereo_scratch.len());
-                            stereo_scratch[..n].fill(0.0);
-                            n
-                        } else {
-                            decode_capture_to_stereo_f32(
-                                data_ptr,
-                                frames,
-                                parsed,
-                                &mut stereo_scratch,
-                            )
-                        };
-
-                        let _ = unsafe { capture_client.ReleaseBuffer(num_frames) };
-
-                        if sample_count > 0 {
-                            resampler.process_interleaved(&stereo_scratch[..sample_count], |chunk| {
-                                let _ = prod.push_slice(chunk);
-                            });
                         }
                     }
-                }
 
-                unsafe {
-                    let _ = audio_client.Stop();
-                    let _ = CloseHandle(event);
+                    unsafe {
+                        let _ = audio_client.Stop();
+                        let _ = CloseHandle(event);
+                    }
+
+                    if need_reconnect && !stop_thread.load(Ordering::Acquire) {
+                        let delay =
+                            RECONNECT_BACKOFF_MS[backoff_idx.min(RECONNECT_BACKOFF_MS.len() - 1)];
+                        backoff_idx = (backoff_idx + 1).min(RECONNECT_BACKOFF_MS.len() - 1);
+                        sleep_interruptible(&stop_thread, delay);
+                    }
                 }
             })
             .map_err(|e| {
@@ -810,6 +1063,7 @@ mod win_impl {
         match init_rx.recv_timeout(Duration::from_secs(3)) {
             Ok(Ok(())) => Ok(WasapiStreamHandle {
                 stop,
+                reconnect,
                 join: Some(join),
             }),
             Ok(Err(err)) => {
@@ -960,91 +1214,91 @@ mod win_impl {
         Ok(wrapped.0)
     }
 
+    fn open_process_loopback_stream(
+        pid: u32,
+    ) -> AppResult<(IAudioClient, IAudioCaptureClient, HANDLE)> {
+        let audio_client = activate_process_loopback_client(pid)?;
+
+        // Request canonical 48,000 Hz, 32-bit IEEE Float, stereo directly from Windows
+        let wave_format = WAVEFORMATEX {
+            wFormatTag: WAVE_FORMAT_IEEE_FLOAT as u16,
+            nChannels: TARGET_CHANNELS as u16,
+            nSamplesPerSec: TARGET_SAMPLE_RATE,
+            nAvgBytesPerSec: TARGET_SAMPLE_RATE * (TARGET_CHANNELS as u32) * 4,
+            nBlockAlign: (TARGET_CHANNELS as u16) * 4,
+            wBitsPerSample: 32,
+            cbSize: 0,
+        };
+
+        unsafe {
+            audio_client.Initialize(
+                AUDCLNT_SHAREMODE_SHARED,
+                AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+                WASAPI_BUFFER_DURATION_HNS,
+                0,
+                &wave_format,
+                None,
+            )
+        }
+        .map_err(|e| {
+            AppError::Audio(format!(
+                "Falha ao inicializar WASAPI Process Loopback (PID {pid}): {e}"
+            ))
+        })?;
+
+        let event = unsafe { CreateEventW(None, false, false, None) }.map_err(|e| {
+            AppError::Audio(format!("Falha ao criar evento Process Loopback: {e}"))
+        })?;
+        if let Err(e) = unsafe { audio_client.SetEventHandle(event) } {
+            unsafe {
+                let _ = CloseHandle(event);
+            }
+            return Err(AppError::Audio(format!(
+                "Falha ao associar evento Process Loopback: {e}"
+            )));
+        }
+
+        let capture_client: IAudioCaptureClient =
+            unsafe { audio_client.GetService() }.map_err(|e| {
+                unsafe {
+                    let _ = CloseHandle(event);
+                }
+                AppError::Audio(format!(
+                    "Falha ao obter IAudioCaptureClient do Process Loopback: {e}"
+                ))
+            })?;
+
+        unsafe { audio_client.Start() }.map_err(|e| {
+            unsafe {
+                let _ = CloseHandle(event);
+            }
+            AppError::Audio(format!(
+                "Falha ao iniciar captura Process Loopback (PID {pid}): {e}"
+            ))
+        })?;
+
+        Ok((audio_client, capture_client, event))
+    }
+
     /// Spawns a dedicated WASAPI Process Loopback thread capturing isolated audio of `pid`
-    /// directly in canonical 48,000 Hz / 32-bit float / stereo without virtual cables.
+    /// directly in canonical 48,000 Hz / 32-bit float / stereo without virtual cables,
+    /// with automatic recovery after Audiosrv restarts while `pid` remains alive.
     pub fn spawn_wasapi_process_loopback(
         pid: u32,
         mut prod: HeapProd<f32>,
     ) -> AppResult<WasapiStreamHandle> {
         let stop = Arc::new(AtomicBool::new(false));
         let stop_thread = Arc::clone(&stop);
+        let reconnect = Arc::new(AtomicBool::new(false));
+        let reconnect_thread = Arc::clone(&reconnect);
         let (init_tx, init_rx) = std::sync::mpsc::channel::<AppResult<()>>();
 
         let join = thread::Builder::new()
             .name(format!("opensound-loopback-{pid}"))
             .spawn(move || {
                 let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL) };
-
-                let setup = (|| -> AppResult<(ComGuard, IAudioClient, IAudioCaptureClient, HANDLE)> {
-                    let com = ComGuard::new()?;
-                    let audio_client = activate_process_loopback_client(pid)?;
-
-                    // Request canonical 48,000 Hz, 32-bit IEEE Float, stereo directly from Windows
-                    let wave_format = WAVEFORMATEX {
-                        wFormatTag: WAVE_FORMAT_IEEE_FLOAT as u16,
-                        nChannels: TARGET_CHANNELS as u16,
-                        nSamplesPerSec: TARGET_SAMPLE_RATE,
-                        nAvgBytesPerSec: TARGET_SAMPLE_RATE * (TARGET_CHANNELS as u32) * 4,
-                        nBlockAlign: (TARGET_CHANNELS as u16) * 4,
-                        wBitsPerSample: 32,
-                        cbSize: 0,
-                    };
-
-                    unsafe {
-                        audio_client.Initialize(
-                            AUDCLNT_SHAREMODE_SHARED,
-                            AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
-                            WASAPI_BUFFER_DURATION_HNS,
-                            0,
-                            &wave_format,
-                            None,
-                        )
-                    }
-                    .map_err(|e| {
-                        AppError::Audio(format!(
-                            "Falha ao inicializar WASAPI Process Loopback (PID {pid}): {e}"
-                        ))
-                    })?;
-
-                    let event = unsafe { CreateEventW(None, false, false, None) }.map_err(|e| {
-                        AppError::Audio(format!("Falha ao criar evento Process Loopback: {e}"))
-                    })?;
-                    if let Err(e) = unsafe { audio_client.SetEventHandle(event) } {
-                        unsafe {
-                            let _ = CloseHandle(event);
-                        }
-                        return Err(AppError::Audio(format!(
-                            "Falha ao associar evento Process Loopback: {e}"
-                        )));
-                    }
-
-                    let capture_client: IAudioCaptureClient =
-                        unsafe { audio_client.GetService() }.map_err(|e| {
-                            unsafe {
-                                let _ = CloseHandle(event);
-                            }
-                            AppError::Audio(format!(
-                                "Falha ao obter IAudioCaptureClient do Process Loopback: {e}"
-                            ))
-                        })?;
-
-                    unsafe { audio_client.Start() }.map_err(|e| {
-                        unsafe {
-                            let _ = CloseHandle(event);
-                        }
-                        AppError::Audio(format!(
-                            "Falha ao iniciar captura Process Loopback (PID {pid}): {e}"
-                        ))
-                    })?;
-
-                    Ok((com, audio_client, capture_client, event))
-                })();
-
-                let (_com, audio_client, capture_client, event) = match setup {
-                    Ok(res) => {
-                        let _ = init_tx.send(Ok(()));
-                        res
-                    }
+                let _com = match ComGuard::new() {
+                    Ok(c) => c,
                     Err(err) => {
                         let _ = init_tx.send(Err(err));
                         return;
@@ -1052,70 +1306,137 @@ mod win_impl {
                 };
 
                 let silent_scratch = [0.0_f32; 2048 * TARGET_CHANNELS];
+                let mut first_attempt = true;
+                let mut backoff_idx = 0usize;
 
                 while !stop_thread.load(Ordering::Acquire) {
-                    let wait = unsafe { WaitForSingleObject(event, WAIT_TIMEOUT_MS) };
-                    if stop_thread.load(Ordering::Acquire) {
-                        break;
-                    }
-                    if wait != WAIT_OBJECT_0 {
-                        continue;
-                    }
-
-                    loop {
-                        let packet_len = match unsafe { capture_client.GetNextPacketSize() } {
-                            Ok(n) => n,
-                            Err(_) => {
-                                stop_thread.store(true, Ordering::Release);
-                                break;
+                    reconnect_thread.store(false, Ordering::Release);
+                    let (audio_client, capture_client, event) =
+                        match open_process_loopback_stream(pid) {
+                            Ok(res) => {
+                                if first_attempt {
+                                    let _ = init_tx.send(Ok(()));
+                                    first_attempt = false;
+                                }
+                                backoff_idx = 0;
+                                res
+                            }
+                            Err(err) => {
+                                if first_attempt {
+                                    let _ = init_tx.send(Err(err));
+                                    return;
+                                }
+                                if !is_process_alive(pid) {
+                                    break;
+                                }
+                                let delay = RECONNECT_BACKOFF_MS
+                                    [backoff_idx.min(RECONNECT_BACKOFF_MS.len() - 1)];
+                                backoff_idx = (backoff_idx + 1).min(RECONNECT_BACKOFF_MS.len() - 1);
+                                sleep_interruptible(&stop_thread, delay);
+                                continue;
                             }
                         };
-                        if packet_len == 0 {
+
+                    let mut need_reconnect = false;
+                    while !stop_thread.load(Ordering::Acquire) {
+                        if reconnect_thread.swap(false, Ordering::AcqRel) {
+                            need_reconnect = true;
                             break;
                         }
-
-                        let mut data_ptr: *mut u8 = ptr::null_mut();
-                        let mut num_frames: u32 = 0;
-                        let mut flags: u32 = 0;
-
-                        if unsafe {
-                            capture_client.GetBuffer(
-                                &mut data_ptr,
-                                &mut num_frames,
-                                &mut flags,
-                                None,
-                                None,
-                            )
-                        }
-                        .is_err()
-                        {
+                        let wait = unsafe { WaitForSingleObject(event, WAIT_TIMEOUT_MS) };
+                        if stop_thread.load(Ordering::Acquire) {
                             break;
                         }
+                        if reconnect_thread.swap(false, Ordering::AcqRel) {
+                            need_reconnect = true;
+                            break;
+                        }
+                        if wait != WAIT_OBJECT_0 {
+                            continue;
+                        }
 
-                        let sample_count = (num_frames as usize) * TARGET_CHANNELS;
-                        if (flags & (AUDCLNT_BUFFERFLAGS_SILENT.0 as u32)) != 0
-                            || data_ptr.is_null()
-                        {
-                            let mut rem = sample_count;
-                            while rem > 0 {
-                                let n = rem.min(silent_scratch.len());
-                                let _ = prod.push_slice(&silent_scratch[..n]);
-                                rem -= n;
-                            }
-                        } else {
-                            let slice = unsafe {
-                                std::slice::from_raw_parts(data_ptr as *const f32, sample_count)
+                        loop {
+                            let packet_len = match unsafe { capture_client.GetNextPacketSize() } {
+                                Ok(n) => n,
+                                Err(e) => {
+                                    if is_recoverable_wasapi_error(e.code()) {
+                                        need_reconnect = true;
+                                    } else {
+                                        stop_thread.store(true, Ordering::Release);
+                                    }
+                                    break;
+                                }
                             };
-                            let _ = prod.push_slice(slice);
+                            if packet_len == 0 {
+                                break;
+                            }
+
+                            let mut data_ptr: *mut u8 = ptr::null_mut();
+                            let mut num_frames: u32 = 0;
+                            let mut flags: u32 = 0;
+
+                            if let Err(e) = unsafe {
+                                capture_client.GetBuffer(
+                                    &mut data_ptr,
+                                    &mut num_frames,
+                                    &mut flags,
+                                    None,
+                                    None,
+                                )
+                            } {
+                                if is_recoverable_wasapi_error(e.code()) {
+                                    need_reconnect = true;
+                                }
+                                break;
+                            }
+
+                            let sample_count = (num_frames as usize) * TARGET_CHANNELS;
+                            if (flags & (AUDCLNT_BUFFERFLAGS_SILENT.0 as u32)) != 0
+                                || data_ptr.is_null()
+                            {
+                                let mut rem = sample_count;
+                                while rem > 0 {
+                                    let n = rem.min(silent_scratch.len());
+                                    let _ = prod.push_slice(&silent_scratch[..n]);
+                                    rem -= n;
+                                }
+                            } else {
+                                let slice = unsafe {
+                                    std::slice::from_raw_parts(
+                                        data_ptr as *const f32,
+                                        sample_count,
+                                    )
+                                };
+                                let _ = prod.push_slice(slice);
+                            }
+
+                            if let Err(e) = unsafe { capture_client.ReleaseBuffer(num_frames) } {
+                                if is_recoverable_wasapi_error(e.code()) {
+                                    need_reconnect = true;
+                                    break;
+                                }
+                            }
                         }
 
-                        let _ = unsafe { capture_client.ReleaseBuffer(num_frames) };
+                        if need_reconnect {
+                            break;
+                        }
                     }
-                }
 
-                unsafe {
-                    let _ = audio_client.Stop();
-                    let _ = CloseHandle(event);
+                    unsafe {
+                        let _ = audio_client.Stop();
+                        let _ = CloseHandle(event);
+                    }
+
+                    if need_reconnect && !stop_thread.load(Ordering::Acquire) {
+                        if !is_process_alive(pid) {
+                            break;
+                        }
+                        let delay =
+                            RECONNECT_BACKOFF_MS[backoff_idx.min(RECONNECT_BACKOFF_MS.len() - 1)];
+                        backoff_idx = (backoff_idx + 1).min(RECONNECT_BACKOFF_MS.len() - 1);
+                        sleep_interruptible(&stop_thread, delay);
+                    }
                 }
             })
             .map_err(|e| {
@@ -1125,6 +1446,7 @@ mod win_impl {
         match init_rx.recv_timeout(Duration::from_secs(4)) {
             Ok(Ok(())) => Ok(WasapiStreamHandle {
                 stop,
+                reconnect,
                 join: Some(join),
             }),
             Ok(Err(err)) => {
@@ -1143,7 +1465,6 @@ mod win_impl {
     }
 
     struct RenderStreamResources {
-        _com: ComGuard,
         audio_client: IAudioClient,
         render_client: IAudioRenderClient,
         event: HANDLE,
@@ -1154,9 +1475,108 @@ mod win_impl {
         resolved_name: String,
     }
 
-    /// Spawns a dedicated WASAPI Render thread for a Master Bus (`A1..B2`), consuming 48 kHz
-    /// stereo f32 from `cons`, resampling via `rubato` when hardware runs at another rate,
-    /// and writing lock-free to `IAudioRenderClient`.
+    fn open_render_stream(device_id: Option<&str>) -> AppResult<RenderStreamResources> {
+        let enumerator: IMMDeviceEnumerator =
+            unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }.map_err(|e| {
+                AppError::Audio(format!("Falha ao criar IMMDeviceEnumerator: {e}"))
+            })?;
+        let device = resolve_device_by_id_or_name(&enumerator, eRender, device_id)?;
+        let resolved_id = get_device_id(&device)?;
+        let resolved_name = get_device_friendly_name(&device);
+
+        let audio_client: IAudioClient =
+            unsafe { device.Activate(CLSCTX_ALL, None) }.map_err(|e| {
+                AppError::Audio(format!("Falha ao ativar saída '{resolved_name}': {e}"))
+            })?;
+
+        let mix_format_ptr = unsafe { audio_client.GetMixFormat() }.map_err(|e| {
+            AppError::Audio(format!(
+                "Falha ao ler MixFormat de '{resolved_name}': {e}"
+            ))
+        })?;
+        let parsed = parse_wave_format(mix_format_ptr);
+        let init_res = unsafe {
+            audio_client.Initialize(
+                AUDCLNT_SHAREMODE_SHARED,
+                AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+                WASAPI_BUFFER_DURATION_HNS,
+                0,
+                mix_format_ptr,
+                None,
+            )
+        };
+        unsafe {
+            CoTaskMemFree(Some(mix_format_ptr as *const c_void));
+        }
+        let parsed = parsed?;
+        init_res.map_err(|e| {
+            AppError::Audio(format!(
+                "Falha ao inicializar WASAPI Render em '{resolved_name}': {e}"
+            ))
+        })?;
+
+        let buffer_frames = unsafe { audio_client.GetBufferSize() }.map_err(|e| {
+            AppError::Audio(format!(
+                "Falha ao consultar tamanho do buffer de '{resolved_name}': {e}"
+            ))
+        })?;
+
+        let event = unsafe { CreateEventW(None, false, false, None) }.map_err(|e| {
+            AppError::Audio(format!("Falha ao criar evento WASAPI Render: {e}"))
+        })?;
+        if let Err(e) = unsafe { audio_client.SetEventHandle(event) } {
+            unsafe {
+                let _ = CloseHandle(event);
+            }
+            return Err(AppError::Audio(format!(
+                "Falha ao associar evento WASAPI Render: {e}"
+            )));
+        }
+
+        let render_client: IAudioRenderClient =
+            unsafe { audio_client.GetService() }.map_err(|e| {
+                unsafe {
+                    let _ = CloseHandle(event);
+                }
+                AppError::Audio(format!(
+                    "Falha ao obter IAudioRenderClient de '{resolved_name}': {e}"
+                ))
+            })?;
+
+        let resampler = StreamingStereoResampler::new(TARGET_SAMPLE_RATE, parsed.sample_rate)?;
+
+        // Pre-fill initial buffer with silence so Start() begins cleanly without pop
+        if let Ok(buf_ptr) = unsafe { render_client.GetBuffer(buffer_frames) } {
+            let zeros = vec![0.0_f32; (buffer_frames as usize) * TARGET_CHANNELS];
+            encode_stereo_f32_to_render(&zeros, buffer_frames as usize, parsed, buf_ptr);
+            let _ = unsafe { render_client.ReleaseBuffer(buffer_frames, 0) };
+        }
+
+        unsafe { audio_client.Start() }.map_err(|e| {
+            unsafe {
+                let _ = CloseHandle(event);
+            }
+            AppError::Audio(format!(
+                "Falha ao iniciar saída WASAPI '{resolved_name}': {e}"
+            ))
+        })?;
+
+        Ok(RenderStreamResources {
+            audio_client,
+            render_client,
+            event,
+            buffer_frames,
+            parsed,
+            resampler,
+            resolved_id,
+            resolved_name,
+        })
+    }
+
+    /// Spawns a dedicated WASAPI Render thread for a Master Bus (`A1..B2` / `DJ-CUE`),
+    /// consuming 48 kHz stereo f32 from `cons`, resampling via `rubato` when hardware runs
+    /// at another rate, and auto-reconnecting cleanly on `AUDCLNT_E_DEVICE_INVALIDATED`,
+    /// `AUDCLNT_E_SERVICE_NOT_RUNNING`, and `AUDCLNT_E_ENDPOINT_CREATE_FAILED`.
     pub fn spawn_wasapi_render(
         bus_label: &'static str,
         device_id: Option<String>,
@@ -1164,218 +1584,190 @@ mod win_impl {
     ) -> AppResult<(WasapiStreamHandle, String, String)> {
         let stop = Arc::new(AtomicBool::new(false));
         let stop_thread = Arc::clone(&stop);
+        let reconnect = Arc::new(AtomicBool::new(false));
+        let reconnect_thread = Arc::clone(&reconnect);
         let (init_tx, init_rx) = std::sync::mpsc::channel::<AppResult<(String, String)>>();
 
         let join = thread::Builder::new()
             .name(format!("opensound-render-{bus_label}"))
             .spawn(move || {
                 let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL) };
-
-                let setup = (|| -> AppResult<RenderStreamResources> {
-                    let com = ComGuard::new()?;
-                    let enumerator: IMMDeviceEnumerator =
-                        unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }.map_err(
-                            |e| AppError::Audio(format!("Falha ao criar IMMDeviceEnumerator: {e}")),
-                        )?;
-                    let device =
-                        resolve_device_by_id_or_name(&enumerator, eRender, device_id.as_deref())?;
-                    let resolved_id = get_device_id(&device)?;
-                    let resolved_name = get_device_friendly_name(&device);
-
-                    let audio_client: IAudioClient =
-                        unsafe { device.Activate(CLSCTX_ALL, None) }.map_err(|e| {
-                            AppError::Audio(format!(
-                                "Falha ao ativar saída '{resolved_name}': {e}"
-                            ))
-                        })?;
-
-                    let mix_format_ptr = unsafe { audio_client.GetMixFormat() }.map_err(|e| {
-                        AppError::Audio(format!(
-                            "Falha ao ler MixFormat de '{resolved_name}': {e}"
-                        ))
-                    })?;
-                    let parsed = parse_wave_format(mix_format_ptr);
-                    let init_res = unsafe {
-                        audio_client.Initialize(
-                            AUDCLNT_SHAREMODE_SHARED,
-                            AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
-                            WASAPI_BUFFER_DURATION_HNS,
-                            0,
-                            mix_format_ptr,
-                            None,
-                        )
-                    };
-                    unsafe {
-                        CoTaskMemFree(Some(mix_format_ptr as *const c_void));
-                    }
-                    let parsed = parsed?;
-                    init_res.map_err(|e| {
-                        AppError::Audio(format!(
-                            "Falha ao inicializar WASAPI Render em '{resolved_name}': {e}"
-                        ))
-                    })?;
-
-                    let buffer_frames = unsafe { audio_client.GetBufferSize() }.map_err(|e| {
-                        AppError::Audio(format!(
-                            "Falha ao consultar tamanho do buffer de '{resolved_name}': {e}"
-                        ))
-                    })?;
-
-                    let event = unsafe { CreateEventW(None, false, false, None) }.map_err(|e| {
-                        AppError::Audio(format!("Falha ao criar evento WASAPI Render: {e}"))
-                    })?;
-                    if let Err(e) = unsafe { audio_client.SetEventHandle(event) } {
-                        unsafe {
-                            let _ = CloseHandle(event);
-                        }
-                        return Err(AppError::Audio(format!(
-                            "Falha ao associar evento WASAPI Render: {e}"
-                        )));
-                    }
-
-                    let render_client: IAudioRenderClient =
-                        unsafe { audio_client.GetService() }.map_err(|e| {
-                            unsafe {
-                                let _ = CloseHandle(event);
-                            }
-                            AppError::Audio(format!(
-                                "Falha ao obter IAudioRenderClient de '{resolved_name}': {e}"
-                            ))
-                        })?;
-
-                    let resampler =
-                        StreamingStereoResampler::new(TARGET_SAMPLE_RATE, parsed.sample_rate)?;
-
-                    // Pre-fill initial buffer with silence so Start() begins cleanly without pop
-                    if let Ok(buf_ptr) = unsafe { render_client.GetBuffer(buffer_frames) } {
-                        let zeros = vec![0.0_f32; (buffer_frames as usize) * TARGET_CHANNELS];
-                        encode_stereo_f32_to_render(&zeros, buffer_frames as usize, parsed, buf_ptr);
-                        let _ = unsafe { render_client.ReleaseBuffer(buffer_frames, 0) };
-                    }
-
-                    unsafe { audio_client.Start() }.map_err(|e| {
-                        unsafe {
-                            let _ = CloseHandle(event);
-                        }
-                        AppError::Audio(format!(
-                            "Falha ao iniciar saída WASAPI '{resolved_name}': {e}"
-                        ))
-                    })?;
-
-                    Ok(RenderStreamResources {
-                        _com: com,
-                        audio_client,
-                        render_client,
-                        event,
-                        buffer_frames,
-                        parsed,
-                        resampler,
-                        resolved_id,
-                        resolved_name,
-                    })
-                })();
-
-                let RenderStreamResources {
-                    _com,
-                    audio_client,
-                    render_client,
-                    event,
-                    buffer_frames,
-                    parsed,
-                    mut resampler,
-                    resolved_id,
-                    resolved_name,
-                } = match setup {
-                    Ok(res) => res,
+                let _com = match ComGuard::new() {
+                    Ok(c) => c,
                     Err(err) => {
                         let _ = init_tx.send(Err(err));
                         return;
                     }
                 };
-                let _ = init_tx.send(Ok((resolved_id, resolved_name)));
 
                 // Pre-allocated scratch buffers (ZERO heap allocations inside render loop)
                 let mut pull_48k = [0.0_f32; 512 * TARGET_CHANNELS];
                 let mut resampled_fifo = vec![0.0_f32; 16_384 * TARGET_CHANNELS];
-                let mut fifo_len = 0usize;
-                let mut render_stereo = vec![0.0_f32; (buffer_frames as usize + 512) * TARGET_CHANNELS];
+                let mut render_stereo = vec![0.0_f32; 8_192 * TARGET_CHANNELS];
+                let mut first_attempt = true;
+                let mut backoff_idx = 0usize;
 
                 while !stop_thread.load(Ordering::Acquire) {
-                    let _ = unsafe { WaitForSingleObject(event, WAIT_TIMEOUT_MS) };
-                    if stop_thread.load(Ordering::Acquire) {
-                        break;
-                    }
-
-                    let padding = match unsafe { audio_client.GetCurrentPadding() } {
-                        Ok(p) => p,
-                        Err(_) => {
-                            stop_thread.store(true, Ordering::Release);
-                            break;
+                    reconnect_thread.store(false, Ordering::Release);
+                    let resources = match open_render_stream(device_id.as_deref()) {
+                        Ok(res) => {
+                            if first_attempt {
+                                let _ =
+                                    init_tx.send(Ok((res.resolved_id.clone(), res.resolved_name.clone())));
+                                first_attempt = false;
+                            }
+                            backoff_idx = 0;
+                            res
+                        }
+                        Err(err) => {
+                            if first_attempt {
+                                let _ = init_tx.send(Err(err));
+                                return;
+                            }
+                            let delay = RECONNECT_BACKOFF_MS
+                                [backoff_idx.min(RECONNECT_BACKOFF_MS.len() - 1)];
+                            backoff_idx = (backoff_idx + 1).min(RECONNECT_BACKOFF_MS.len() - 1);
+                            sleep_interruptible(&stop_thread, delay);
+                            continue;
                         }
                     };
-                    let frames_avail = buffer_frames.saturating_sub(padding) as usize;
-                    if frames_avail == 0 {
-                        continue;
-                    }
 
-                    // Keep latency bounded if crystal clocks between mixer and DAC drift slightly
-                    let occ = cons.occupied_len();
-                    if occ > DRIFT_HIGH_WATER_SAMPLES {
-                        let skip = (occ - DRIFT_TARGET_SAMPLES) & !1;
+                    let RenderStreamResources {
+                        audio_client,
+                        render_client,
+                        event,
+                        buffer_frames,
+                        parsed,
+                        mut resampler,
+                        ..
+                    } = resources;
+
+                    let needed_cap = (buffer_frames as usize + 512) * TARGET_CHANNELS;
+                    if render_stereo.len() < needed_cap {
+                        render_stereo.resize(needed_cap, 0.0);
+                    }
+                    let mut fifo_len = 0usize;
+
+                    // Drain stale backlog accumulated while Audiosrv was restarting
+                    let occ_on_open = cons.occupied_len();
+                    if occ_on_open > DRIFT_TARGET_SAMPLES {
+                        let skip = (occ_on_open - DRIFT_TARGET_SAMPLES) & !1;
                         let _ = cons.skip(skip);
                     }
 
-                    let needed_samples = (frames_avail * TARGET_CHANNELS).min(render_stereo.len());
-
-                    if resampler.is_passthrough() {
-                        let popped = cons.pop_slice(&mut render_stereo[..needed_samples]);
-                        if popped < needed_samples {
-                            render_stereo[popped..needed_samples].fill(0.0);
+                    let mut need_reconnect = false;
+                    while !stop_thread.load(Ordering::Acquire) {
+                        if reconnect_thread.swap(false, Ordering::AcqRel) {
+                            need_reconnect = true;
+                            break;
                         }
-                    } else {
-                        while fifo_len < needed_samples {
-                            let popped = cons.pop_slice(&mut pull_48k);
-                            if popped == 0 {
+                        let _ = unsafe { WaitForSingleObject(event, WAIT_TIMEOUT_MS) };
+                        if stop_thread.load(Ordering::Acquire) {
+                            break;
+                        }
+                        if reconnect_thread.swap(false, Ordering::AcqRel) {
+                            need_reconnect = true;
+                            break;
+                        }
+
+                        let padding = match unsafe { audio_client.GetCurrentPadding() } {
+                            Ok(p) => p,
+                            Err(e) => {
+                                if is_recoverable_wasapi_error(e.code()) {
+                                    need_reconnect = true;
+                                } else {
+                                    stop_thread.store(true, Ordering::Release);
+                                }
                                 break;
                             }
-                            let aligned = popped & !1;
-                            resampler.process_interleaved(&pull_48k[..aligned], |chunk| {
-                                let space = resampled_fifo.len().saturating_sub(fifo_len);
-                                let take = chunk.len().min(space);
-                                resampled_fifo[fifo_len..fifo_len + take]
-                                    .copy_from_slice(&chunk[..take]);
-                                fifo_len += take;
-                            });
+                        };
+                        let frames_avail = buffer_frames.saturating_sub(padding) as usize;
+                        if frames_avail == 0 {
+                            continue;
                         }
 
-                        let avail = fifo_len.min(needed_samples);
-                        render_stereo[..avail].copy_from_slice(&resampled_fifo[..avail]);
-                        if avail < needed_samples {
-                            render_stereo[avail..needed_samples].fill(0.0);
+                        // Keep latency bounded if crystal clocks between mixer and DAC drift slightly
+                        let occ = cons.occupied_len();
+                        if occ > DRIFT_HIGH_WATER_SAMPLES {
+                            let skip = (occ - DRIFT_TARGET_SAMPLES) & !1;
+                            let _ = cons.skip(skip);
                         }
-                        if avail > 0 {
-                            let rem = fifo_len - avail;
-                            if rem > 0 {
-                                resampled_fifo.copy_within(avail..fifo_len, 0);
+
+                        let needed_samples =
+                            (frames_avail * TARGET_CHANNELS).min(render_stereo.len());
+
+                        if resampler.is_passthrough() {
+                            let popped = cons.pop_slice(&mut render_stereo[..needed_samples]);
+                            if popped < needed_samples {
+                                render_stereo[popped..needed_samples].fill(0.0);
                             }
-                            fifo_len = rem;
+                        } else {
+                            while fifo_len < needed_samples {
+                                let popped = cons.pop_slice(&mut pull_48k);
+                                if popped == 0 {
+                                    break;
+                                }
+                                let aligned = popped & !1;
+                                resampler.process_interleaved(&pull_48k[..aligned], |chunk| {
+                                    let space = resampled_fifo.len().saturating_sub(fifo_len);
+                                    let take = chunk.len().min(space);
+                                    resampled_fifo[fifo_len..fifo_len + take]
+                                        .copy_from_slice(&chunk[..take]);
+                                    fifo_len += take;
+                                });
+                            }
+
+                            let avail = fifo_len.min(needed_samples);
+                            render_stereo[..avail].copy_from_slice(&resampled_fifo[..avail]);
+                            if avail < needed_samples {
+                                render_stereo[avail..needed_samples].fill(0.0);
+                            }
+                            if avail > 0 {
+                                let rem = fifo_len - avail;
+                                if rem > 0 {
+                                    resampled_fifo.copy_within(avail..fifo_len, 0);
+                                }
+                                fifo_len = rem;
+                            }
+                        }
+
+                        match unsafe { render_client.GetBuffer(frames_avail as u32) } {
+                            Ok(buf_ptr) => {
+                                encode_stereo_f32_to_render(
+                                    &render_stereo[..needed_samples],
+                                    frames_avail,
+                                    parsed,
+                                    buf_ptr,
+                                );
+                                if let Err(e) =
+                                    unsafe { render_client.ReleaseBuffer(frames_avail as u32, 0) }
+                                {
+                                    if is_recoverable_wasapi_error(e.code()) {
+                                        need_reconnect = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            Err(e) => {
+                                if is_recoverable_wasapi_error(e.code()) {
+                                    need_reconnect = true;
+                                    break;
+                                }
+                            }
                         }
                     }
 
-                    if let Ok(buf_ptr) = unsafe { render_client.GetBuffer(frames_avail as u32) } {
-                        encode_stereo_f32_to_render(
-                            &render_stereo[..needed_samples],
-                            frames_avail,
-                            parsed,
-                            buf_ptr,
-                        );
-                        let _ = unsafe { render_client.ReleaseBuffer(frames_avail as u32, 0) };
+                    unsafe {
+                        let _ = audio_client.Stop();
+                        let _ = CloseHandle(event);
                     }
-                }
 
-                unsafe {
-                    let _ = audio_client.Stop();
-                    let _ = CloseHandle(event);
+                    if need_reconnect && !stop_thread.load(Ordering::Acquire) {
+                        let delay =
+                            RECONNECT_BACKOFF_MS[backoff_idx.min(RECONNECT_BACKOFF_MS.len() - 1)];
+                        backoff_idx = (backoff_idx + 1).min(RECONNECT_BACKOFF_MS.len() - 1);
+                        sleep_interruptible(&stop_thread, delay);
+                    }
                 }
             })
             .map_err(|e| {
@@ -1386,6 +1778,7 @@ mod win_impl {
             Ok(Ok((resolved_id, resolved_name))) => Ok((
                 WasapiStreamHandle {
                     stop,
+                    reconnect,
                     join: Some(join),
                 },
                 resolved_id,
@@ -1410,6 +1803,7 @@ mod win_impl {
 #[cfg(not(target_os = "windows"))]
 mod win_impl {
     use super::*;
+    use std::time::Duration;
 
     pub fn list_mixer_devices() -> AppResult<MixerDevicesSnapshot> {
         Ok(MixerDevicesSnapshot {
@@ -1425,6 +1819,19 @@ mod win_impl {
 
     pub fn list_audio_sessions() -> AppResult<Vec<AudioAppSession>> {
         Ok(Vec::new())
+    }
+
+    pub fn probe_microphone_capture<F>(
+        _device_id: &str,
+        _max_duration: Duration,
+        _check_ready: F,
+    ) -> AppResult<u64>
+    where
+        F: Fn() -> bool,
+    {
+        Err(AppError::Audio(
+            "Captura WASAPI disponível apenas no Windows.".to_string(),
+        ))
     }
 
     pub fn spawn_wasapi_capture(
@@ -1457,8 +1864,8 @@ mod win_impl {
 }
 
 pub use win_impl::{
-    list_audio_sessions, list_mixer_devices, spawn_wasapi_capture, spawn_wasapi_process_loopback,
-    spawn_wasapi_render,
+    list_audio_sessions, list_mixer_devices, probe_microphone_capture, spawn_wasapi_capture,
+    spawn_wasapi_process_loopback, spawn_wasapi_render,
 };
 
 #[cfg(test)]

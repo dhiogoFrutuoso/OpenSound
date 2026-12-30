@@ -66,10 +66,17 @@ public:
         HANDLE Event) override;
 
 private:
-    static bool is_supported_uncompressed_format(const UNCOMPRESSEDAUDIOFORMAT& fmt);
+    static bool extract_uncompressed_format(
+        IAudioMediaType* media_type,
+        UNCOMPRESSEDAUDIOFORMAT& out_fmt) noexcept;
+    static bool is_supported_float_format(const UNCOMPRESSEDAUDIOFORMAT& fmt) noexcept;
+    static HRESULT negotiate_format(
+        IAudioMediaType* pOppositeFormat,
+        IAudioMediaType* pRequestedFormat,
+        IAudioMediaType** ppSupportedFormat) noexcept;
     static float soft_limit(float x) noexcept;
 
-    void try_map_shared_memory() noexcept;
+    bool try_map_shared_memory(DWORD* out_last_error = nullptr) noexcept;
     void unmap_shared_memory() noexcept;
     bool pop_resampled_stereo_frame(
         OpenSoundApoSharedMem* shm,
@@ -83,12 +90,17 @@ private:
     UINT32 m_channels{1};
     FLOAT m_sample_rate{48000.0f};
 
-    // Shared memory handle + mapped view (opened off-RT in LockForProcess or lazily on throttled retry)
+    // File-backed anonymous mapping handle + view (opened off-RT in LockForProcess)
     HANDLE m_shm_handle{nullptr};
     OpenSoundApoSharedMem* m_shm{nullptr};
     uint64_t m_last_map_attempt_ms{0};
 
-    // Simple fractional linear resampler state (for non-48 kHz mics like 44.1 kHz)
+    // Per-instance SPMC ring cursor so multiple concurrent capture apps (Discord, Roblox,
+    // OpenSound meter) each receive smooth audio without stealing frames from one another.
+    uint64_t m_local_read_pos{0};
+    bool m_local_read_synced{false};
+
+    // Simple fractional linear resampler state (for non-48 kHz mics like 44.1 kHz / 16 kHz)
     double m_resample_phase{0.0};
     float m_prev_l{0.0f};
     float m_prev_r{0.0f};

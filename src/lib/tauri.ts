@@ -176,6 +176,8 @@ export const tauriApi = {
     invoke<ApoStatusSnapshot>("uninstall_apo_microphone", { endpointId }),
   setApoMode: (mode: ApoInjectionMode, enabled: boolean) =>
     invoke<ApoStatusSnapshot>("set_apo_mode", { mode, enabled }),
+  openApoDebugLog: () => invoke<void>("open_apo_debug_log"),
+  reinitializeAudioStreams: () => invoke<void>("reinitialize_audio_streams"),
 
   // Phase 3 Block A: Live Battle DJ Dual-Deck, FX Rack, CUE & MIDI
   getDjConfig: () => invoke<DjConfig>("get_dj_config"),

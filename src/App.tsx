@@ -10,13 +10,16 @@ import { MixerTab } from "./components/tabs/MixerTab";
 import { SettingsTab } from "./components/tabs/SettingsTab";
 import { VoicepadTab } from "./components/tabs/VoicepadTab";
 import { useAppStore } from "./store/useAppStore";
-import type { SoundItem, VoiceStateEvent } from "./types";
+import type { MixerConfig, SoundItem, VoiceStateEvent } from "./types";
 
 export const App: React.FC = () => {
   const activeTab = useAppStore((s) => s.activeTab);
   const initialize = useAppStore((s) => s.initialize);
   const setItemsFromEvent = useAppStore((s) => s.setItemsFromEvent);
   const setVoiceStateFromEvent = useAppStore((s) => s.setVoiceStateFromEvent);
+  const setMixerFromEvent = useAppStore((s) => s.setMixerFromEvent);
+  const refreshMixerHardware = useAppStore((s) => s.refreshMixerHardware);
+  const refreshApoStatus = useAppStore((s) => s.refreshApoStatus);
 
   useEffect(() => {
     void initialize();
@@ -32,11 +35,29 @@ export const App: React.FC = () => {
       }
     );
 
+    const unlistenMixer = listen<MixerConfig>("mixer:updated", (event) => {
+      setMixerFromEvent(event.payload);
+    });
+
+    const unlistenStreams = listen<void>("audio:streams-reinitialized", () => {
+      void refreshMixerHardware(false);
+      void refreshApoStatus();
+    });
+
     return () => {
       void unlistenLibrary.then((fn) => fn());
       void unlistenVoice.then((fn) => fn());
+      void unlistenMixer.then((fn) => fn());
+      void unlistenStreams.then((fn) => fn());
     };
-  }, [initialize, setItemsFromEvent, setVoiceStateFromEvent]);
+  }, [
+    initialize,
+    setItemsFromEvent,
+    setVoiceStateFromEvent,
+    setMixerFromEvent,
+    refreshMixerHardware,
+    refreshApoStatus,
+  ]);
 
   return (
     <div className="h-screen w-screen flex flex-col bg-chassis-950 text-ink-primary overflow-hidden">

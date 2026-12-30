@@ -150,6 +150,8 @@ pub fn run() {
             commands::install_apo_microphone,
             commands::uninstall_apo_microphone,
             commands::set_apo_mode,
+            commands::open_apo_debug_log,
+            commands::reinitialize_audio_streams,
             // Phase 3 Block A: Live Battle DJ Dual-Deck, FX, CUE & MIDI
             commands::get_dj_config,
             commands::update_dj_config,

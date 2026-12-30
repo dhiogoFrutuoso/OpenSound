@@ -9,7 +9,7 @@ use tauri::{AppHandle, Emitter, State};
 use crate::audio::apo_installer::{self, APO_DIRECT_DEVICE_SENTINEL};
 use crate::audio::dj::DjRtCommand;
 use crate::audio::dj_dsp::analyze_track_peaks_and_bpm;
-use crate::audio::{decode_file, TARGET_SAMPLE_RATE, VB_CABLE_OFFICIAL_URL};
+use crate::audio::{db_to_linear, decode_file, TARGET_SAMPLE_RATE, VB_CABLE_OFFICIAL_URL};
 use crate::downloader;
 use crate::error::{AppError, AppResult};
 use crate::models::{
@@ -158,6 +158,7 @@ pub fn get_active_output_device(state: State<'_, AppState>) -> Option<String> {
 
 #[tauri::command]
 pub fn set_output_device(
+    app: AppHandle,
     state: State<'_, AppState>,
     device_name: Option<String>,
 ) -> AppResult<String> {
@@ -186,19 +187,36 @@ pub fn set_output_device(
         a1.device_name = Some(resolved_name.clone());
     }
     storage::save_config(&cfg)?;
+    let _ = app.emit("mixer:updated", &cfg.mixer);
     Ok(resolved_name)
 }
 
 #[tauri::command]
-pub fn set_master_volume(state: State<'_, AppState>, volume: f32) -> AppResult<f32> {
+pub fn set_master_volume(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    volume: f32,
+) -> AppResult<f32> {
     let clamped = volume.clamp(0.0, 1.5);
-    state.audio.set_master_volume(clamped);
+    let (gain_db, muted) = state.audio.set_master_volume(clamped);
     let mut cfg = state
         .config
         .write()
         .map_err(|_| AppError::LockPoisoned("config"))?;
     cfg.master_volume = clamped;
+    if let Some(a1) = cfg
+        .mixer
+        .masters
+        .iter_mut()
+        .find(|m| m.id == MixerBusId::A1)
+    {
+        a1.muted = muted;
+        if !muted {
+            a1.gain_db = gain_db;
+        }
+    }
     storage::save_config(&cfg)?;
+    let _ = app.emit("mixer:updated", &cfg.mixer);
     Ok(clamped)
 }
 
@@ -877,6 +895,14 @@ pub fn update_master_params(
     }
 
     state.audio.apply_master_config(master);
+    if payload.id == MixerBusId::A1 {
+        let synced_vol = if master.muted {
+            0.0
+        } else {
+            db_to_linear(master.gain_db).clamp(0.0, 1.5)
+        };
+        cfg.master_volume = synced_vol;
+    }
     if persist {
         storage::save_config(&cfg)?;
     }
@@ -931,6 +957,7 @@ pub fn get_apo_status(state: State<'_, AppState>) -> AppResult<ApoStatusSnapshot
 
 #[tauri::command]
 pub async fn install_apo_microphone(
+    app: AppHandle,
     state: State<'_, AppState>,
     endpoint_id: String,
     friendly_name: String,
@@ -944,20 +971,46 @@ pub async fn install_apo_microphone(
         ));
     }
 
+    // 1. Cleanly release active WASAPI streams BEFORE Audiosrv restarts
+    state.audio.suspend_all_wasapi_streams();
+
     let ep_id_bg = ep_id.clone();
     let ep_name_bg = ep_name.clone();
-    tokio::task::spawn_blocking(move || {
+    let install_res = tokio::task::spawn_blocking(move || {
         apo_installer::install_apo_on_microphone(&ep_id_bg, &ep_name_bg)
     })
     .await
-    .map_err(|e| AppError::Audio(format!("Falha ao executar instalador elevado APO: {e}")))??;
+    .map_err(|e| AppError::Audio(format!("Falha ao executar instalador elevado APO: {e}")))?;
 
-    // Bind Bus B1 to Direct Mic Injection (`apo-direct`) and update config + echo prevention
-    let _ = state
-        .audio
-        .set_master_bus_device(MixerBusId::B1, Some(APO_DIRECT_DEVICE_SENTINEL.to_string()))?;
+    if let Err(err) = install_res {
+        // Reinitialize all WASAPI streams even on rollback/error so A1 headphones & mic recover immediately
+        let (mixer_snap, apo_snap, dj_snap, fallback_a1) = {
+            let cfg = state
+                .config
+                .read()
+                .map_err(|_| AppError::LockPoisoned("config"))?;
+            (
+                cfg.mixer.clone(),
+                cfg.apo.clone(),
+                cfg.dj.clone(),
+                cfg.output_device.clone(),
+            )
+        };
+        state.audio.reinitialize_all_audio_streams(
+            &mixer_snap,
+            &apo_snap,
+            &dj_snap,
+            fallback_a1.as_deref(),
+        );
+        let _ = app.emit("audio:streams-reinitialized", ());
+        return Err(err);
+    }
 
-    let apo_cfg = {
+    // 2. Ensure non-elevated Session 1 process is mapped onto C:\ProgramData\OpenSound\apo_bridge.shm
+    let _ = state.audio.ensure_apo_bridge_ready(mode);
+
+    // 3. Persist Bus B1 -> Direct Mic Injection (`apo-direct`) + APO config
+    let (mixer_snap, apo_cfg, dj_snap, fallback_a1) = {
         let mut cfg = state
             .config
             .write()
@@ -977,10 +1030,25 @@ pub async fn install_apo_microphone(
             b1.device_name = Some(format!("APO Direto · {ep_name}"));
         }
 
-        state.audio.sync_apo_routing(&cfg.mixer, &cfg.apo);
         storage::save_config(&cfg)?;
-        cfg.apo.clone()
+        (
+            cfg.mixer.clone(),
+            cfg.apo.clone(),
+            cfg.dj.clone(),
+            cfg.output_device.clone(),
+        )
     };
+
+    // 4. Automatically reinitialize ALL WASAPI streams (A1 headphones, Microfone 1, Apps, CUE)
+    state.audio.reinitialize_all_audio_streams(
+        &mixer_snap,
+        &apo_cfg,
+        &dj_snap,
+        fallback_a1.as_deref(),
+    );
+    state.audio.sync_apo_routing(&mixer_snap, &apo_cfg);
+    let _ = app.emit("mixer:updated", &mixer_snap);
+    let _ = app.emit("audio:streams-reinitialized", ());
 
     let telemetry = state.audio.apo_telemetry();
     apo_installer::inspect_apo_status(&apo_cfg, telemetry)
@@ -988,6 +1056,7 @@ pub async fn install_apo_microphone(
 
 #[tauri::command]
 pub async fn uninstall_apo_microphone(
+    app: AppHandle,
     state: State<'_, AppState>,
     endpoint_id: String,
 ) -> AppResult<ApoStatusSnapshot> {
@@ -998,17 +1067,41 @@ pub async fn uninstall_apo_microphone(
         ));
     }
 
-    // Immediately switch shared memory to PassThrough before restarting Audiosrv
+    // Immediately switch shared memory to PassThrough and release WASAPI handles before restarting Audiosrv
     state.audio.set_apo_mode(ApoInjectionMode::PassThrough);
+    state.audio.suspend_all_wasapi_streams();
 
     let ep_id_bg = ep_id.clone();
-    tokio::task::spawn_blocking(move || apo_installer::uninstall_apo_from_microphone(&ep_id_bg))
-        .await
-        .map_err(|e| AppError::Audio(format!("Falha ao restaurar microfone original: {e}")))??;
+    let uninstall_res = tokio::task::spawn_blocking(move || {
+        apo_installer::uninstall_apo_from_microphone(&ep_id_bg)
+    })
+    .await
+    .map_err(|e| AppError::Audio(format!("Falha ao restaurar microfone original: {e}")))?;
 
-    let _ = state.audio.set_master_bus_device(MixerBusId::B1, None)?;
+    if let Err(err) = uninstall_res {
+        let (mixer_snap, apo_snap, dj_snap, fallback_a1) = {
+            let cfg = state
+                .config
+                .read()
+                .map_err(|_| AppError::LockPoisoned("config"))?;
+            (
+                cfg.mixer.clone(),
+                cfg.apo.clone(),
+                cfg.dj.clone(),
+                cfg.output_device.clone(),
+            )
+        };
+        state.audio.reinitialize_all_audio_streams(
+            &mixer_snap,
+            &apo_snap,
+            &dj_snap,
+            fallback_a1.as_deref(),
+        );
+        let _ = app.emit("audio:streams-reinitialized", ());
+        return Err(err);
+    }
 
-    let apo_cfg = {
+    let (mixer_snap, apo_cfg, dj_snap, fallback_a1) = {
         let mut cfg = state
             .config
             .write()
@@ -1034,13 +1127,75 @@ pub async fn uninstall_apo_microphone(
                 b1.device_name = None;
             }
         }
-        state.audio.sync_apo_routing(&cfg.mixer, &cfg.apo);
         storage::save_config(&cfg)?;
-        cfg.apo.clone()
+        (
+            cfg.mixer.clone(),
+            cfg.apo.clone(),
+            cfg.dj.clone(),
+            cfg.output_device.clone(),
+        )
     };
+
+    state.audio.reinitialize_all_audio_streams(
+        &mixer_snap,
+        &apo_cfg,
+        &dj_snap,
+        fallback_a1.as_deref(),
+    );
+    state.audio.sync_apo_routing(&mixer_snap, &apo_cfg);
+    let _ = app.emit("mixer:updated", &mixer_snap);
+    let _ = app.emit("audio:streams-reinitialized", ());
 
     let telemetry = state.audio.apo_telemetry();
     apo_installer::inspect_apo_status(&apo_cfg, telemetry)
+}
+
+#[tauri::command]
+pub fn open_apo_debug_log() -> AppResult<()> {
+    let log_path = apo_installer::apo_debug_log_path();
+    if !log_path.exists() {
+        apo_installer::append_debug_log("Log de diagnóstico APO inicializado pelo usuário.");
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        Command::new("notepad.exe")
+            .arg(&log_path)
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .map_err(|e| {
+                AppError::io(
+                    format!("Não foi possível abrir o log '{}'", log_path.display()),
+                    e,
+                )
+            })?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub fn reinitialize_audio_streams(app: AppHandle, state: State<'_, AppState>) -> AppResult<()> {
+    let (mixer_snap, apo_snap, dj_snap, fallback_a1) = {
+        let cfg = state
+            .config
+            .read()
+            .map_err(|_| AppError::LockPoisoned("config"))?;
+        (
+            cfg.mixer.clone(),
+            cfg.apo.clone(),
+            cfg.dj.clone(),
+            cfg.output_device.clone(),
+        )
+    };
+    state.audio.reinitialize_all_audio_streams(
+        &mixer_snap,
+        &apo_snap,
+        &dj_snap,
+        fallback_a1.as_deref(),
+    );
+    let _ = app.emit("audio:streams-reinitialized", ());
+    Ok(())
 }
 
 #[tauri::command]

@@ -13,8 +13,8 @@ use tauri::{AppHandle, Emitter};
 use crate::audio::apo_bridge::{ApoBridgeTelemetry, ApoSharedBridge};
 use crate::audio::dj::{DjController, DjRtCommand};
 use crate::audio::dsp::{
-    db_to_linear, ramp_frames, soft_limit, GainRamp, RAMP_DURATION_MS, TARGET_CHANNELS,
-    TARGET_SAMPLE_RATE,
+    db_to_linear, linear_to_db, ramp_frames, soft_limit, GainRamp, MIN_DB_MUTE, RAMP_DURATION_MS,
+    TARGET_CHANNELS, TARGET_SAMPLE_RATE,
 };
 use crate::audio::midi::MidiManager;
 use crate::audio::mixer::MixerEngine;
@@ -89,12 +89,6 @@ impl SharedAtomics {
     #[inline]
     fn master_volume(&self) -> f32 {
         f32::from_bits(self.master_volume_bits.load(Ordering::Relaxed))
-    }
-
-    #[inline]
-    fn set_master_volume(&self, volume: f32) {
-        self.master_volume_bits
-            .store(volume.clamp(0.0, 1.5).to_bits(), Ordering::Relaxed);
     }
 
     /// Lock-free peak accumulation from the real-time audio thread.
@@ -543,21 +537,23 @@ pub struct AudioEngine {
     ram_cache: Arc<RwLock<HashMap<String, Arc<DecodedAudio>>>>,
     mixer: MixerEngine,
     dj: Arc<DjController>,
-    apo_bridge: Option<ApoSharedBridge>,
+    apo_bridge: Mutex<Option<ApoSharedBridge>>,
     midi: MidiManager,
     next_token: AtomicU64,
 }
 
 impl AudioEngine {
     pub fn new(
-        initial_volume: f32,
+        _initial_volume: f32,
         initial_device: Option<String>,
         initial_mixer: &MixerConfig,
         initial_apo: &ApoConfig,
         initial_dj: &DjConfig,
         app: AppHandle,
     ) -> AppResult<Self> {
-        let atomics = Arc::new(SharedAtomics::new(initial_volume));
+        // Voicepad internal generator runs at unity (1.0); global MASTER OUT controls Master Bus A1
+        // directly so Voicepad, DJ, Apps, and Footer are 100% unified without affecting B1.
+        let atomics = Arc::new(SharedAtomics::new(1.0));
         let registry = Arc::new(Mutex::new(VoiceRegistry::default()));
         let ram_cache = Arc::new(RwLock::new(HashMap::new()));
 
@@ -595,6 +591,7 @@ impl AudioEngine {
             dj_reclaim_cons,
             apo_sink,
         )?;
+        let a1_meter_tap = mixer.a1_meter_tap();
 
         // Phase 3 USB MIDI controller manager
         let midi = MidiManager::new(
@@ -606,7 +603,7 @@ impl AudioEngine {
             let _ = midi.connect_by_name(Some(saved_midi.as_str()));
         }
 
-        // Background reclamation & push-telemetry thread for Phase 1 Voicepad UI (~30 Hz active, 0 Hz idle)
+        // Background reclamation & push-telemetry thread for Voicepad & Footer Master A1 (~30 Hz active, 0 Hz idle)
         let atomics_for_tel = Arc::clone(&atomics);
         let registry_for_tel = Arc::clone(&registry);
 
@@ -653,7 +650,9 @@ impl AudioEngine {
                         }
                     }
 
-                    let (peak_l, peak_r) = atomics_for_tel.take_peaks();
+                    // Drain internal peaks and publish Master A1 peaks to GlobalFooter VU meter
+                    let _ = atomics_for_tel.take_peaks();
+                    let (peak_l, peak_r) = a1_meter_tap.take_peaks();
                     let is_nonzero = peak_l > 0.0005 || peak_r > 0.0005;
                     if is_nonzero || last_meter_nonzero {
                         let _ = app.emit("audio:meter", MeterPayload { peak_l, peak_r });
@@ -672,7 +671,7 @@ impl AudioEngine {
             ram_cache,
             mixer,
             dj,
-            apo_bridge,
+            apo_bridge: Mutex::new(apo_bridge),
             midi,
             next_token: AtomicU64::new(1),
         })
@@ -727,9 +726,36 @@ impl AudioEngine {
         self.mixer.active_master_device_name(MixerBusId::A1)
     }
 
-    /// Sets Phase 1 Voicepad master gain atomically (`0.0..=1.5`, smoothed in DSP).
-    pub fn set_master_volume(&self, volume: f32) {
-        self.atomics.set_master_volume(volume);
+    /// Syncs `MASTER OUT` (`0.0..=1.5`) directly to Master Bus A1 (`gain_db` and `muted`).
+    pub fn set_master_volume(&self, volume: f32) -> (f32, bool) {
+        let clamped = volume.clamp(0.0, 1.5);
+        let muted = clamped <= 0.001;
+        let gain_db = if muted {
+            MIN_DB_MUTE
+        } else {
+            linear_to_db(clamped).clamp(MIN_DB_MUTE, 12.0)
+        };
+        self.mixer.set_a1_master_gain_and_mute(gain_db, muted);
+        (gain_db, muted)
+    }
+
+    pub fn suspend_all_wasapi_streams(&self) {
+        self.mixer.suspend_all_wasapi_streams();
+    }
+
+    pub fn trigger_reconnect_all_streams(&self) {
+        self.mixer.trigger_reconnect_all_streams();
+    }
+
+    pub fn reinitialize_all_audio_streams(
+        &self,
+        mixer_cfg: &MixerConfig,
+        apo_cfg: &ApoConfig,
+        dj_cfg: &DjConfig,
+        fallback_a1_device: Option<&str>,
+    ) {
+        self.mixer
+            .reinitialize_all_audio_streams(mixer_cfg, apo_cfg, dj_cfg, fallback_a1_device);
     }
 
     // -------------------------------------------------------------------------
@@ -1014,26 +1040,48 @@ impl AudioEngine {
     }
 
     pub fn set_apo_mode(&self, mode: ApoInjectionMode) {
-        if let Some(ref bridge) = self.apo_bridge {
+        if let Ok(guard) = self.apo_bridge.lock() {
+            if let Some(ref bridge) = *guard {
+                bridge.set_mode(mode);
+            }
+        }
+    }
+
+    pub fn ensure_apo_bridge_ready(&self, mode: ApoInjectionMode) -> AppResult<()> {
+        let mut guard = self
+            .apo_bridge
+            .lock()
+            .map_err(|_| AppError::LockPoisoned("apo_bridge"))?;
+        if guard.is_none() {
+            let bridge = ApoSharedBridge::start()?;
+            bridge.set_mode(mode);
+            let sink = bridge.realtime_sink();
+            self.mixer.set_apo_sink(Some(sink));
+            *guard = Some(bridge);
+        } else if let Some(ref bridge) = *guard {
             bridge.set_mode(mode);
         }
+        Ok(())
     }
 
     pub fn apo_telemetry(&self) -> ApoBridgeTelemetry {
         self.apo_bridge
-            .as_ref()
-            .map(ApoSharedBridge::telemetry)
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(ApoSharedBridge::telemetry))
             .unwrap_or_default()
     }
 
     pub fn sync_apo_routing(&self, mixer_cfg: &MixerConfig, apo_cfg: &ApoConfig) {
         self.mixer.sync_apo_routing(mixer_cfg, apo_cfg);
-        if let Some(ref bridge) = self.apo_bridge {
-            bridge.set_mode(if apo_cfg.enabled {
-                apo_cfg.mode
-            } else {
-                ApoInjectionMode::PassThrough
-            });
+        if let Ok(guard) = self.apo_bridge.lock() {
+            if let Some(ref bridge) = *guard {
+                bridge.set_mode(if apo_cfg.enabled {
+                    apo_cfg.mode
+                } else {
+                    ApoInjectionMode::PassThrough
+                });
+            }
         }
     }
 }
