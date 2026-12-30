@@ -8,12 +8,14 @@ use std::time::{Duration, Instant};
 use notify::{Config, Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use tauri::{AppHandle, Emitter, Manager};
 
+use crate::error::{AppError, AppResult};
 use crate::models::{AudioCategory, SoundItem};
 use crate::storage;
 use crate::AppState;
 
 enum WatcherControl {
     SwitchDir(PathBuf),
+    Shutdown,
 }
 
 /// Live filesystem watcher monitoring `<library_dir>/efeitos` and `<library_dir>/sons`
@@ -23,7 +25,7 @@ pub struct LibraryWatcher {
 }
 
 impl LibraryWatcher {
-    pub fn start(initial_dir: PathBuf, app: AppHandle) -> Self {
+    pub fn start(initial_dir: PathBuf, app: AppHandle) -> AppResult<Self> {
         let (control_tx, control_rx) = mpsc::channel::<WatcherControl>();
 
         thread::Builder::new()
@@ -31,17 +33,27 @@ impl LibraryWatcher {
             .spawn(move || {
                 run_watcher_loop(initial_dir, control_rx, app);
             })
-            .expect("Falha ao iniciar thread do monitor de biblioteca");
+            .map_err(|e| {
+                AppError::Library(format!("Falha ao iniciar monitor de biblioteca: {e}"))
+            })?;
 
-        Self {
+        Ok(Self {
             control_tx: Mutex::new(control_tx),
-        }
+        })
     }
 
     /// Re-targets the watcher to a newly selected library directory.
     pub fn switch_directory(&self, new_dir: PathBuf) {
         if let Ok(tx) = self.control_tx.lock() {
             let _ = tx.send(WatcherControl::SwitchDir(new_dir));
+        }
+    }
+}
+
+impl Drop for LibraryWatcher {
+    fn drop(&mut self) {
+        if let Ok(tx) = self.control_tx.lock() {
+            let _ = tx.send(WatcherControl::Shutdown);
         }
     }
 }
@@ -58,15 +70,18 @@ fn run_watcher_loop(
     let debounce_window = Duration::from_millis(350);
 
     loop {
-        // Check if the user switched library directories
-        if let Ok(WatcherControl::SwitchDir(next_dir)) = control_rx.try_recv() {
-            current_dir = next_dir;
-            drop(watcher);
-            watcher = create_watcher_for_dir(&current_dir, fs_tx.clone());
-            dirty_since = None;
+        while let Ok(ctrl) = control_rx.try_recv() {
+            match ctrl {
+                WatcherControl::SwitchDir(next_dir) => {
+                    current_dir = next_dir;
+                    drop(watcher);
+                    watcher = create_watcher_for_dir(&current_dir, fs_tx.clone());
+                    dirty_since = None;
+                }
+                WatcherControl::Shutdown => return,
+            }
         }
 
-        // Wait briefly for filesystem events
         match fs_rx.recv_timeout(Duration::from_millis(120)) {
             Ok(Ok(event)) => {
                 if is_relevant_event(&event) {
@@ -74,13 +89,12 @@ fn run_watcher_loop(
                 }
             }
             Ok(Err(err)) => {
-                eprintln!("[OpenSound Watcher] Erro de monitoramento: {}", err);
+                eprintln!("[OpenSound Watcher] Erro de monitoramento: {err}");
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
 
-        // Debounce rapid bursts (e.g. yt-dlp/ffmpeg writing or renaming temp files)
         if let Some(last_change) = dirty_since {
             if last_change.elapsed() >= debounce_window {
                 dirty_since = None;
@@ -114,7 +128,10 @@ fn is_relevant_event(event: &Event) -> bool {
         return false;
     }
 
-    // Trigger reconcile if any touched path is a supported audio file (or unknown on rename/remove)
+    if !event.paths.is_empty() && event.paths.iter().all(|p| storage::is_temp_artifact(p)) {
+        return false;
+    }
+
     event.paths.is_empty()
         || event
             .paths
@@ -131,12 +148,10 @@ pub fn sync_library_and_notify(app: &AppHandle, library_dir: &Path) -> Vec<Sound
 
     let state = app.state::<AppState>();
 
-    // Update shared library state
     if let Ok(mut guard) = state.library.write() {
         *guard = updated.clone();
     }
 
-    // Retain only valid SFX IDs in RAM cache and preload newly added SFX in background
     let valid_sfx_ids: HashSet<String> = updated
         .items
         .iter()
@@ -161,15 +176,16 @@ pub fn sync_library_and_notify(app: &AppHandle, library_dir: &Path) -> Vec<Sound
 
     if !missing_sfx.is_empty() {
         let app_clone = app.clone();
-        thread::spawn(move || {
-            let state = app_clone.state::<AppState>();
-            for (id, path) in missing_sfx {
-                let _ = state.audio.preload_effect(&id, &path);
-            }
-        });
+        let _ = thread::Builder::new()
+            .name("opensound-sfx-preloader".to_string())
+            .spawn(move || {
+                let state = app_clone.state::<AppState>();
+                for (id, path) in missing_sfx {
+                    let _ = state.audio.preload_effect(&id, &path);
+                }
+            });
     }
 
-    // Keep global shortcuts synchronized if a file with a shortcut was manually removed
     state.hotkeys.sync_from_library(app, &updated.items);
 
     let _ = app.emit("library:updated", &updated.items);

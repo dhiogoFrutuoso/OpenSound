@@ -4,90 +4,51 @@
 
 @layer base {
   * {
-    border-color: rgba(255, 255, 255, 0.08);
+    border-color: #242832;
   }
 
   body {
     user-select: none;
-    background-color: #090a0e;
-    color: #f4f4f5;
+    background-color: #0B0C0E;
+    color: #E8ECF1;
+    font-feature-settings: "cv02", "cv03", "cv04", "cv11";
   }
 
   input,
   textarea {
     user-select: text;
   }
+
+  :focus-visible {
+    outline: 1px solid #F59E0B;
+    outline-offset: 1px;
+  }
 }
 
-/* Custom Dark Studio Scrollbar */
+/* Precision Dark Hardware Scrollbar */
 ::-webkit-scrollbar {
-  width: 7px;
-  height: 7px;
+  width: 6px;
+  height: 6px;
 }
 
 ::-webkit-scrollbar-track {
-  background: transparent;
+  background: #0B0C0E;
 }
 
 ::-webkit-scrollbar-thumb {
-  background: #242a38;
-  border-radius: 9999px;
+  background: #242832;
+  border-radius: 2px;
 }
 
 ::-webkit-scrollbar-thumb:hover {
-  background: #363f54;
+  background: #3A4254;
 }
 
-/* Custom Studio Range Sliders */
-input[type="range"].studio-slider {
-  -webkit-appearance: none;
-  appearance: none;
-  background: transparent;
-  cursor: pointer;
-}
-
-input[type="range"].studio-slider::-webkit-slider-runnable-track {
-  height: 5px;
-  border-radius: 9999px;
-  background: #242a38;
-}
-
-input[type="range"].studio-slider::-webkit-slider-thumb {
-  -webkit-appearance: none;
-  appearance: none;
-  width: 14px;
-  height: 14px;
-  border-radius: 9999px;
-  background: #818cf8;
-  border: 2px solid #0f1117;
-  margin-top: -4.5px;
-  box-shadow: 0 0 0 2px rgba(129, 140, 248, 0.25);
-  transition: transform 0.12s ease, background-color 0.12s ease;
-}
-
-input[type="range"].studio-slider:hover::-webkit-slider-thumb {
-  transform: scale(1.12);
-  background: #a5b4fc;
-}
-
-@keyframes eq-bounce {
-  0%,
-  100% {
-    transform: scaleY(0.25);
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    transition-duration: 0.01ms !important;
   }
-  50% {
-    transform: scaleY(1);
-  }
-}
-
-.animate-eq-1 {
-  animation: eq-bounce 0.55s ease-in-out infinite;
-}
-
-.animate-eq-2 {
-  animation: eq-bounce 0.42s ease-in-out 0.12s infinite;
-}
-
-.animate-eq-3 {
-  animation: eq-bounce 0.62s ease-in-out 0.22s infinite;
 }

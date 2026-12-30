@@ -47,6 +47,11 @@ export interface VoiceStateEvent {
   preview: PreviewState;
 }
 
+export interface MeterPayload {
+  peakL: number;
+  peakR: number;
+}
+
 export interface BinaryStatus {
   ytDlpInstalled: boolean;
   ytDlpPath: string | null;

@@ -1,11 +1,13 @@
-import { invoke } from "@tauri-apps/api/core";
+import { Channel, invoke } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
 import type {
   AppConfig,
   AudioCategory,
   AudioDeviceInfo,
+  BinaryProgressEvent,
   BinaryStatus,
   ChangeLibraryDirResult,
+  DownloadProgressEvent,
   MyInstantsResult,
   PreviewState,
   SoundItem,
@@ -36,6 +38,8 @@ export const tauriApi = {
 
   playEffect: (id: string) => invoke<void>("play_effect", { id }),
   playPreview: (id: string) => invoke<PreviewState>("play_preview", { id }),
+  setItemLiveGain: (id: string, gainDb: number) =>
+    invoke<void>("set_item_live_gain", { id, gainDb }),
   pausePreview: () => invoke<void>("pause_preview"),
   resumePreview: () => invoke<void>("resume_preview"),
   seekPreview: (positionMs: number) =>
@@ -48,15 +52,29 @@ export const tauriApi = {
     invoke<SoundItem>("update_sound_item", { payload }),
   setSoundHotkey: (id: string, hotkey: string | null) =>
     invoke<SoundItem>("set_sound_hotkey", { id, hotkey }),
-  deleteSoundItem: (id: string) => invoke<SoundItem[]>("delete_sound_item", { id }),
+  deleteSoundItem: (id: string) =>
+    invoke<SoundItem[]>("delete_sound_item", { id }),
 
   checkBinaries: () => invoke<BinaryStatus>("check_binaries"),
-  installBinaries: () => invoke<BinaryStatus>("install_binaries"),
+  installBinaries: (onProgress: (ev: BinaryProgressEvent) => void) => {
+    const channel = new Channel<BinaryProgressEvent>();
+    channel.onmessage = onProgress;
+    return invoke<BinaryStatus>("install_binaries", { onProgress: channel });
+  },
 
   searchYoutube: (query: string) =>
     invoke<YouTubeSearchResult[]>("search_youtube", { query }),
-  downloadYoutubeAudio: (request: YouTubeDownloadRequest) =>
-    invoke<SoundItem[]>("download_youtube_audio", { request }),
+  downloadYoutubeAudio: (
+    request: YouTubeDownloadRequest,
+    onProgress: (ev: DownloadProgressEvent) => void
+  ) => {
+    const channel = new Channel<DownloadProgressEvent>();
+    channel.onmessage = onProgress;
+    return invoke<SoundItem[]>("download_youtube_audio", {
+      request,
+      onProgress: channel,
+    });
+  },
 
   searchMyinstants: (query: string) =>
     invoke<MyInstantsResult[]>("search_myinstants", { query }),
@@ -65,13 +83,18 @@ export const tauriApi = {
   downloadMyinstantsSound: (
     title: string,
     mp3Url: string,
-    category: AudioCategory
-  ) =>
-    invoke<SoundItem[]>("download_myinstants_sound", {
+    category: AudioCategory,
+    onProgress: (ev: DownloadProgressEvent) => void
+  ) => {
+    const channel = new Channel<DownloadProgressEvent>();
+    channel.onmessage = onProgress;
+    return invoke<SoundItem[]>("download_myinstants_sound", {
       title,
       mp3Url,
       category,
-    }),
+      onProgress: channel,
+    });
+  },
 
   importLocalFiles: (paths: string[], category: AudioCategory) =>
     invoke<SoundItem[]>("import_local_files", { paths, category }),
@@ -119,8 +142,14 @@ export function formatDurationMs(ms: number | null | undefined): string {
 }
 
 export function formatDb(db: number): string {
+  if (!Number.isFinite(db) || db <= -59.5) return "-∞ dB";
   if (Math.abs(db) < 0.05) return "0.0 dB";
   return `${db > 0 ? "+" : ""}${db.toFixed(1)} dB`;
+}
+
+export function linearToMasterDb(linear: number): number {
+  if (!Number.isFinite(linear) || linear <= 0.001) return -60;
+  return Math.max(-60, 20 * Math.log10(linear));
 }
 
 /**
@@ -201,29 +230,33 @@ function mapEventCodeToAccelerator(code: string): string | null {
   return specialMap[code] ?? null;
 }
 
-/** Formats Tauri shortcut strings nicely for UI badges (e.g. `Control+KeyA` -> `Ctrl + A`). */
+/** Formats Tauri shortcut strings cleanly for hardware keycap badges. */
 export function formatShortcutLabel(shortcut: string): string {
   return shortcut
     .split("+")
     .map((part) => {
-      if (part === "Control" || part === "CommandOrControl") return "Ctrl";
+      if (part === "Control" || part === "CommandOrControl") return "CTRL";
+      if (part === "Alt") return "ALT";
+      if (part === "Shift") return "SHIFT";
+      if (part === "Super") return "WIN";
       if (part.startsWith("Key")) return part.slice(3);
       if (part.startsWith("Digit")) return part.slice(5);
-      if (part.startsWith("Numpad")) return `Num ${part.slice(6)}`;
-      return part;
+      if (part.startsWith("Numpad")) return `NUM ${part.slice(6)}`;
+      return part.toUpperCase();
     })
-    .join(" + ");
+    .join("+");
 }
 
+/** Calibrated studio hardware pad color swatches (synced with Rust `STUDIO_PAD_PALETTE`). */
 export const PAD_COLOR_SWATCHES = [
-  "#6366f1",
-  "#8b5cf6",
-  "#ec4899",
-  "#f43f5e",
-  "#f97316",
-  "#eab308",
-  "#10b981",
-  "#14b8a6",
-  "#06b6d4",
-  "#3b82f6",
-];
+  "#F59E0B",
+  "#38BDF8",
+  "#22C55E",
+  "#EF4444",
+  "#FB923C",
+  "#14B8A6",
+  "#EAB308",
+  "#60A5FA",
+  "#F43F5E",
+  "#84CC16",
+] as const;

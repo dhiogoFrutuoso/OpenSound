@@ -1,0 +1,109 @@
+{
+  "skills": {
+    "clean-code": {
+      "commit": "5702729f134fbaeb290d59ef438f561826affcb1",
+      "computedHash": "6d1b87910bdf6c821307828c7c3691f26f42d21bc86364f1fb4e32918a25934b",
+      "installMode": "copy",
+      "skillPath": "clean-code/SKILL.md",
+      "source": "wondelai/skills",
+      "sourceType": "github"
+    },
+    "frontend-design": {
+      "commit": "719bc4d770751e89b8937629f83a2f87bcdef070",
+      "computedHash": "83485963700bcf11d5bf78118facb301676b69d918fee2e45a95e7f1a2840f6c",
+      "installMode": "copy",
+      "skillPath": "skills/frontend-design/SKILL.md",
+      "source": "anthropics/skills",
+      "sourceType": "github"
+    },
+    "frontend-design-deslop": {
+      "commit": "e5d716ee487337a59875121469094e8fa0e84fbe",
+      "computedHash": "5723cf29b2fcbbd2f87b48ab796d36cabfcbfe8e7f7a29b7c0466bd208036b4d",
+      "installMode": "copy",
+      "skillPath": "skills/frontend-design-deslop/SKILL.md",
+      "source": "samber/cc-skills",
+      "sourceType": "github"
+    },
+    "refactoring-ui": {
+      "commit": "5702729f134fbaeb290d59ef438f561826affcb1",
+      "computedHash": "19dc69d87a9f1db3533254557ce97d8fd543dfa0688e2eb2214b8017e12419bc",
+      "installMode": "copy",
+      "skillPath": "refactoring-ui/SKILL.md",
+      "source": "wondelai/skills",
+      "sourceType": "github"
+    },
+    "rust-async-patterns": {
+      "commit": "6bd882757248cbe78282d8625b61fec169bf3045",
+      "computedHash": "52c7c67b98b153f52f6a1731b29962c139fe6f721954dc4c105cc245aa757c7d",
+      "installMode": "copy",
+      "skillPath": "plugins/systems-programming/skills/rust-async-patterns/SKILL.md",
+      "source": "wshobson/agents",
+      "sourceType": "github"
+    },
+    "rust-best-practices": {
+      "commit": "7bb6475737811c4e20d6cee177d582b091ad44e0",
+      "computedHash": "7e12e68aa50152eb7ba9ea1f88ca5380c846ea0175f8ab6788bb79b7faf12ca0",
+      "installMode": "copy",
+      "skillPath": "skills/rust-best-practices/SKILL.md",
+      "source": "apollographql/skills",
+      "sourceType": "github"
+    },
+    "systematic-debugging": {
+      "commit": "522986dabe61efd8bee711a6ffe30df679cf6195",
+      "computedHash": "14693affd1af7c3c480d49856f25f3315dd19c418d9ec554da4890f533825153",
+      "installMode": "copy",
+      "skillPath": "skills/systematic-debugging/SKILL.md",
+      "source": "obra/superpowers",
+      "sourceType": "github"
+    },
+    "tailwind-design-system": {
+      "commit": "6bd882757248cbe78282d8625b61fec169bf3045",
+      "computedHash": "c807f0c9619e8c389879f55846c2e395956f1073ab6d01a93fbb30b340015ab1",
+      "installMode": "copy",
+      "skillPath": "plugins/frontend-mobile-development/skills/tailwind-design-system/SKILL.md",
+      "source": "wshobson/agents",
+      "sourceType": "github"
+    },
+    "tauri-v2": {
+      "commit": "35e7f7deae689e12b94f9c242b8f59efe0f66476",
+      "computedHash": "785f2858f21d8d6757c136dded755da9ebb16d292391defcb7171e445c03e77d",
+      "installMode": "copy",
+      "skillPath": ".claude/skills/tauri-v2/SKILL.md",
+      "source": "nodnarbnitram/claude-code-extensions",
+      "sourceType": "github"
+    },
+    "typescript-advanced-types": {
+      "commit": "6bd882757248cbe78282d8625b61fec169bf3045",
+      "computedHash": "b5d0037172e60e7a98f18d6689e0059f247e46fc8e3f75333f5dee1042eb6b81",
+      "installMode": "copy",
+      "skillPath": "plugins/javascript-typescript/skills/typescript-advanced-types/SKILL.md",
+      "source": "wshobson/agents",
+      "sourceType": "github"
+    },
+    "vercel-react-best-practices": {
+      "commit": "18e8440f8e9eebe072fe1617bf19af957e942a97",
+      "computedHash": "5b2570ca07db182833ba721f0f2c4482370a91a2d4b494050c3388fb8efe6a05",
+      "installMode": "copy",
+      "skillPath": "skills/react-best-practices/SKILL.md",
+      "source": "vercel-labs/agent-skills",
+      "sourceType": "github"
+    },
+    "verification-before-completion": {
+      "commit": "522986dabe61efd8bee711a6ffe30df679cf6195",
+      "computedHash": "09b0e3a4689c1c38a3b8fc6ef57a1d4165aa33c0013d546dbde9dd348941a319",
+      "installMode": "copy",
+      "skillPath": "skills/verification-before-completion/SKILL.md",
+      "source": "obra/superpowers",
+      "sourceType": "github"
+    },
+    "web-design-guidelines": {
+      "commit": "18e8440f8e9eebe072fe1617bf19af957e942a97",
+      "computedHash": "5994e4cfd86144903d2ba750f862b9e36af15e3297aac983679e347b99f6cb71",
+      "installMode": "copy",
+      "skillPath": "skills/web-design-guidelines/SKILL.md",
+      "source": "vercel-labs/agent-skills",
+      "sourceType": "github"
+    }
+  },
+  "version": 2
+}

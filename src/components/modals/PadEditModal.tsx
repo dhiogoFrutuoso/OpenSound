@@ -4,7 +4,6 @@ import {
   RotateCcw,
   Save,
   Trash2,
-  Volume2,
   X,
 } from "lucide-react";
 import {
@@ -15,6 +14,8 @@ import {
 } from "../../lib/tauri";
 import { useAppStore } from "../../store/useAppStore";
 import type { SoundItem } from "../../types";
+import { StudioFader } from "../studio/StudioFader";
+import { StudioKnob } from "../studio/StudioKnob";
 
 interface PadEditModalProps {
   item: SoundItem | null;
@@ -27,11 +28,12 @@ export const PadEditModal: React.FC<PadEditModalProps> = ({
 }) => {
   const updateSound = useAppStore((s) => s.updateSound);
   const setSoundHotkey = useAppStore((s) => s.setSoundHotkey);
+  const setItemLiveGain = useAppStore((s) => s.setItemLiveGain);
   const deleteSound = useAppStore((s) => s.deleteSound);
 
   const [name, setName] = useState("");
   const [gainDb, setGainDb] = useState(0);
-  const [color, setColor] = useState("#6366f1");
+  const [color, setColor] = useState<string>("#F59E0B");
   const [hotkey, setHotkey] = useState<string | null>(null);
   const [recordingHotkey, setRecordingHotkey] = useState(false);
   const [saving, setSaving] = useState(false);
@@ -74,6 +76,11 @@ export const PadEditModal: React.FC<PadEditModalProps> = ({
 
   const isEffect = item.category === "efeitos";
 
+  const handleGainChange = (nextDb: number) => {
+    setGainDb(nextDb);
+    setItemLiveGain(item.id, nextDb);
+  };
+
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
     setSaving(true);
@@ -103,30 +110,36 @@ export const PadEditModal: React.FC<PadEditModalProps> = ({
   };
 
   return (
-    <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4">
-      <div className="w-full max-w-md rounded-2xl bg-studio-900 border border-white/10 shadow-2xl overflow-hidden">
-        <div className="px-5 py-4 border-b border-white/10 flex items-center justify-between">
-          <div>
-            <h2 className="text-sm font-semibold text-zinc-100">
-              {isEffect ? "Configurar Pad de Efeito" : "Configurar Som / Beat"}
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-label="Configurar item de áudio"
+      className="fixed inset-0 z-50 bg-black/80 flex items-center justify-center p-4"
+    >
+      <div className="w-full max-w-md rounded-[4px] bg-chassis-900 border border-chassis-600 shadow-2xl overflow-hidden">
+        <div className="px-4 py-3 border-b border-chassis-700 bg-chassis-950 flex items-center justify-between">
+          <div className="min-w-0">
+            <h2 className="text-[13px] font-semibold text-ink-primary">
+              {isEffect ? "Propriedades do Pad (SFX)" : "Propriedades da Faixa"}
             </h2>
-            <p className="text-[11px] font-mono text-zinc-500 truncate max-w-[300px]">
+            <p className="text-[10px] font-mono text-ink-muted truncate max-w-[320px] mt-0.5">
               {item.relativePath}
             </p>
           </div>
           <button
             type="button"
             onClick={onClose}
-            className="p-1.5 rounded-lg text-zinc-400 hover:text-zinc-100 hover:bg-white/5"
+            aria-label="Fechar"
+            className="p-1.5 rounded-[3px] text-ink-muted hover:text-ink-primary hover:bg-chassis-800"
           >
             <X className="w-4 h-4" />
           </button>
         </div>
 
-        <form onSubmit={(e) => void handleSave(e)} className="p-5 space-y-5">
+        <form onSubmit={(e) => void handleSave(e)} className="p-4 space-y-4">
           {/* Display Name */}
-          <div className="space-y-1.5">
-            <label className="text-xs font-medium text-zinc-300">
+          <div className="space-y-1">
+            <label className="text-[10px] font-mono uppercase tracking-[0.06em] text-ink-secondary">
               Nome exibido
             </label>
             <input
@@ -134,64 +147,82 @@ export const PadEditModal: React.FC<PadEditModalProps> = ({
               value={name}
               onChange={(e) => setName(e.target.value)}
               placeholder="Nome do som"
-              className="w-full px-3 py-2 rounded-lg bg-studio-950 border border-white/10 text-sm text-zinc-100 focus:outline-none focus:border-indigo-500"
+              className="w-full px-2.5 py-2 rounded-[3px] bg-well border border-chassis-700 text-[13px] text-ink-primary focus:outline-none focus:border-signal-amber"
             />
           </div>
 
-          {/* Individual Gain */}
-          <div className="space-y-2">
+          {/* Individual Trim Gain (StudioKnob + StudioFader) */}
+          <div className="rounded-[3px] bg-chassis-950 border border-chassis-700 p-3 space-y-2.5">
             <div className="flex items-center justify-between">
-              <label className="text-xs font-medium text-zinc-300 flex items-center gap-1.5">
-                <Volume2 className="w-3.5 h-3.5 text-indigo-400" />
-                <span>Ganho individual</span>
-              </label>
-              <div className="flex items-center gap-2">
-                <span className="text-xs font-mono text-zinc-200 tabular-nums">
+              <span className="text-[10px] font-mono uppercase tracking-[0.06em] text-ink-secondary">
+                Ganho Individual (Trim)
+              </span>
+              <div className="flex items-center gap-1.5">
+                <span className="text-[12px] font-mono tabular-nums text-signal-amber">
                   {formatDb(gainDb)}
                 </span>
                 <button
                   type="button"
-                  onClick={() => setGainDb(0)}
-                  title="Resetar ganho para 0 dB"
-                  className="p-1 rounded text-zinc-500 hover:text-zinc-200 hover:bg-white/5"
+                  onClick={() => handleGainChange(0)}
+                  title="Resetar ganho para 0.0 dB"
+                  className="p-1 rounded-[2px] text-ink-muted hover:text-ink-primary hover:bg-chassis-800"
                 >
                   <RotateCcw className="w-3 h-3" />
                 </button>
               </div>
             </div>
-            <input
-              type="range"
-              min={-24}
-              max={12}
-              step={0.5}
-              value={gainDb}
-              onChange={(e) => setGainDb(Number(e.target.value))}
-              className="studio-slider w-full"
-            />
-            <div className="flex justify-between text-[10px] font-mono text-zinc-500">
-              <span>-24 dB</span>
-              <span>0 dB</span>
-              <span>+12 dB</span>
+
+            <div className="flex items-center gap-3">
+              <StudioKnob
+                value={gainDb}
+                min={-24}
+                max={12}
+                step={0.5}
+                defaultValue={0}
+                bipolarCenter={0}
+                size={42}
+                label="Potenciômetro de ganho individual"
+                onChange={handleGainChange}
+              />
+              <div className="flex-1 space-y-1">
+                <StudioFader
+                  value={gainDb}
+                  min={-24}
+                  max={12}
+                  step={0.5}
+                  defaultValue={0}
+                  unityValue={0}
+                  orientation="horizontal"
+                  label="Fader de ganho individual"
+                  accentColor={gainDb > 0 ? "#F59E0B" : "#38BDF8"}
+                  onChange={handleGainChange}
+                />
+                <div className="flex justify-between text-[9px] font-mono tabular-nums text-ink-muted">
+                  <span>-24 dB</span>
+                  <span>0 dB</span>
+                  <span>+12 dB</span>
+                </div>
+              </div>
             </div>
           </div>
 
-          {/* Pad Color (SFX) */}
+          {/* Pad LED Color (SFX) */}
           {isEffect && (
-            <div className="space-y-2">
-              <label className="text-xs font-medium text-zinc-300">
-                Cor do Pad
+            <div className="space-y-1.5">
+              <label className="text-[10px] font-mono uppercase tracking-[0.06em] text-ink-secondary">
+                Cor do LED do Pad
               </label>
-              <div className="flex items-center gap-2 flex-wrap">
+              <div className="flex items-center gap-1.5 flex-wrap">
                 {PAD_COLOR_SWATCHES.map((swatch) => (
                   <button
                     key={swatch}
                     type="button"
                     onClick={() => setColor(swatch)}
                     style={{ backgroundColor: swatch }}
-                    className={`w-7 h-7 rounded-lg transition-transform ${
+                    className={`w-6 h-6 rounded-[2px] border ${
                       color.toLowerCase() === swatch.toLowerCase()
-                        ? "ring-2 ring-white scale-110"
-                        : "opacity-75 hover:opacity-100"
+                        ? "border-ink-primary ring-1 ring-ink-primary"
+                        : "border-chassis-700 opacity-75 hover:opacity-100"
                     }`}
                     title={swatch}
                   />
@@ -200,7 +231,7 @@ export const PadEditModal: React.FC<PadEditModalProps> = ({
                   type="color"
                   value={color}
                   onChange={(e) => setColor(e.target.value)}
-                  className="w-7 h-7 rounded-lg bg-transparent border border-white/20 cursor-pointer"
+                  className="w-6 h-6 rounded-[2px] bg-well border border-chassis-600 cursor-pointer"
                   title="Cor personalizada"
                 />
               </div>
@@ -209,53 +240,53 @@ export const PadEditModal: React.FC<PadEditModalProps> = ({
 
           {/* Global Keyboard Hotkey Recorder (SFX) */}
           {isEffect && (
-            <div className="space-y-2">
-              <label className="text-xs font-medium text-zinc-300 flex items-center gap-1.5">
-                <Keyboard className="w-3.5 h-3.5 text-indigo-400" />
-                <span>Atalho global de teclado (Windows)</span>
+            <div className="space-y-1.5">
+              <label className="text-[10px] font-mono uppercase tracking-[0.06em] text-ink-secondary flex items-center gap-1.5">
+                <Keyboard className="w-3 h-3 text-signal-amber" />
+                <span>Atalho Global do Windows</span>
               </label>
               <div className="flex items-center gap-2">
                 <button
                   type="button"
                   onClick={() => setRecordingHotkey((prev) => !prev)}
-                  className={`flex-1 px-3 py-2.5 rounded-lg border text-xs font-mono transition-all ${
+                  className={`flex-1 px-3 py-2 rounded-[3px] border text-[12px] font-mono ${
                     recordingHotkey
-                      ? "bg-indigo-500/20 border-indigo-400 text-indigo-200 animate-pulse"
-                      : "bg-studio-950 border-white/10 text-zinc-200 hover:border-white/25"
+                      ? "bg-chassis-800 border-signal-amber text-signal-amber"
+                      : "bg-well border-chassis-700 text-ink-primary hover:border-chassis-600"
                   }`}
                 >
                   {recordingHotkey
-                    ? "Pressione a combinação de teclas (Esc cancela)..."
+                    ? "Pressione a combinação (Esc cancela)..."
                     : hotkey
                     ? formatShortcutLabel(hotkey)
-                    : "Clique para gravar atalho global"}
+                    : "Clique para atribuir tecla"}
                 </button>
                 {hotkey && !recordingHotkey && (
                   <button
                     type="button"
                     onClick={() => setHotkey(null)}
-                    className="px-2.5 py-2.5 rounded-lg bg-studio-850 hover:bg-studio-800 border border-white/10 text-xs text-zinc-400 hover:text-zinc-100"
+                    className="px-2.5 py-2 rounded-[3px] bg-chassis-800 hover:bg-chassis-700 border border-chassis-600 text-[11px] text-ink-secondary hover:text-ink-primary"
                   >
                     Limpar
                   </button>
                 )}
               </div>
-              <p className="text-[11px] text-zinc-500">
-                Funciona mesmo com o OpenSound minimizado ou durante jogos em
-                tela cheia.
+              <p className="text-[11px] text-ink-muted">
+                Dispara mesmo com o OpenSound minimizado ou sobre jogos em tela
+                cheia.
               </p>
             </div>
           )}
 
           {/* Footer actions */}
-          <div className="pt-2 border-t border-white/10 flex items-center justify-between gap-3">
+          <div className="pt-3 border-t border-chassis-700 flex items-center justify-between gap-3">
             <button
               type="button"
               onClick={() => void handleDelete()}
-              className={`flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-medium transition-colors ${
+              className={`flex items-center gap-1.5 px-3 py-1.5 rounded-[3px] text-[12px] font-medium border ${
                 confirmDelete
-                  ? "bg-rose-600 text-white hover:bg-rose-500"
-                  : "bg-rose-500/10 text-rose-400 hover:bg-rose-500/20 border border-rose-500/20"
+                  ? "bg-signal-red border-signal-red text-ink-primary"
+                  : "bg-chassis-950 border-signal-red/40 text-signal-red hover:bg-signal-red/15"
               }`}
             >
               <Trash2 className="w-3.5 h-3.5" />
@@ -266,14 +297,14 @@ export const PadEditModal: React.FC<PadEditModalProps> = ({
               <button
                 type="button"
                 onClick={onClose}
-                className="px-3.5 py-2 rounded-lg text-xs font-medium text-zinc-400 hover:text-zinc-100 hover:bg-white/5"
+                className="px-3 py-1.5 rounded-[3px] text-[12px] text-ink-secondary hover:text-ink-primary hover:bg-chassis-800"
               >
                 Cancelar
               </button>
               <button
                 type="submit"
                 disabled={saving}
-                className="flex items-center gap-1.5 px-4 py-2 rounded-lg bg-indigo-500 hover:bg-indigo-400 text-white text-xs font-semibold disabled:opacity-50"
+                className="flex items-center gap-1.5 px-4 py-1.5 rounded-[3px] bg-signal-amber hover:bg-[#fbbf24] text-chassis-950 text-[12px] font-semibold disabled:opacity-50"
               >
                 <Save className="w-3.5 h-3.5" />
                 <span>Salvar</span>

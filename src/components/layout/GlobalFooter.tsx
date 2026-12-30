@@ -1,25 +1,28 @@
 import React, { useRef } from "react";
 import { RefreshCw, Speaker, Square, Volume2, VolumeX } from "lucide-react";
+import { formatDb, linearToMasterDb } from "../../lib/tauri";
 import { useAppStore } from "../../store/useAppStore";
+import { CanvasVuMeter } from "../studio/CanvasVuMeter";
+import { StudioFader } from "../studio/StudioFader";
 
 export const GlobalFooter: React.FC = () => {
-  const config = useAppStore((s) => s.config);
+  const masterVolume = useAppStore((s) => s.config?.masterVolume ?? 1.0);
   const devices = useAppStore((s) => s.devices);
   const activeDeviceName = useAppStore((s) => s.activeDeviceName);
-  const voiceState = useAppStore((s) => s.voiceState);
+  const hasActiveAudio = useAppStore(
+    (s) => s.voiceState.activeIds.length > 0 || s.voiceState.preview.isPlaying
+  );
   const stopAll = useAppStore((s) => s.stopAll);
   const setMasterVolume = useAppStore((s) => s.setMasterVolume);
   const setOutputDevice = useAppStore((s) => s.setOutputDevice);
   const refreshDevices = useAppStore((s) => s.refreshDevices);
 
   const prevNonZeroVol = useRef<number>(1.0);
-  const masterVolume = config?.masterVolume ?? 1.0;
-  const masterPercent = Math.round(masterVolume * 100);
-  const hasActiveAudio =
-    voiceState.activeIds.length > 0 || voiceState.preview.isPlaying;
+  const masterDb = linearToMasterDb(masterVolume);
+  const isMuted = masterVolume <= 0.001;
 
   const handleToggleMute = () => {
-    if (masterVolume > 0.001) {
+    if (!isMuted) {
       prevNonZeroVol.current = masterVolume;
       void setMasterVolume(0);
     } else {
@@ -28,87 +31,116 @@ export const GlobalFooter: React.FC = () => {
   };
 
   return (
-    <footer className="h-16 shrink-0 border-t border-white/10 bg-studio-900/95 backdrop-blur px-5 flex items-center justify-between gap-6">
-      {/* Left: Stop All emergency panic button */}
-      <div className="flex items-center gap-3">
+    <footer className="h-14 shrink-0 border-t border-chassis-700 bg-chassis-900 px-3.5 flex items-center justify-between gap-5">
+      {/* Left: Hardware Panic Stop All + Engine Spec */}
+      <div className="flex items-center gap-3 shrink-0">
         <button
           type="button"
-          onClick={() => void stopAll()}
-          title="Interromper imediatamente todos os sons e previews"
-          className={`flex items-center gap-2 px-4 py-2 rounded-lg font-semibold text-xs tracking-wide uppercase transition-all ${
+          onPointerDown={(e) => {
+            if (e.button === 0) void stopAll();
+          }}
+          onKeyDown={(e) => {
+            if (e.key === "Enter" || e.key === " ") {
+              e.preventDefault();
+              void stopAll();
+            }
+          }}
+          title="Interrompe imediatamente todos os efeitos e previews (com rampa anti-clique)"
+          className={`flex items-center gap-2 px-3.5 py-1.5 rounded-[3px] border text-[11px] font-mono font-semibold uppercase tracking-wider transition-colors duration-75 ${
             hasActiveAudio
-              ? "bg-rose-600 hover:bg-rose-500 text-white shadow-lg shadow-rose-950/70 ring-1 ring-rose-400/50"
-              : "bg-rose-600/85 hover:bg-rose-500 text-white"
+              ? "bg-signal-red border-[#ef4444] text-ink-primary hover:bg-[#b91c1c]"
+              : "bg-chassis-800 border-chassis-600 text-ink-secondary hover:border-signal-red hover:text-ink-primary"
           }`}
         >
-          <Square className="w-3.5 h-3.5 fill-current" />
+          <Square className="w-3 h-3 fill-current" />
           <span>Stop All</span>
         </button>
-        <span className="hidden lg:inline text-[11px] text-zinc-500 font-mono">
-          48 kHz • 32f • Stereo
-        </span>
+
+        <div className="hidden xl:flex items-center gap-1.5 px-2 py-1 bg-well border border-chassis-700 rounded-[2px] text-[10px] font-mono tabular-nums text-ink-muted">
+          <span>48.0 kHz</span>
+          <span className="text-chassis-600">/</span>
+          <span>32f</span>
+          <span className="text-chassis-600">/</span>
+          <span>ST</span>
+        </div>
       </div>
 
-      {/* Center: Voicepad Master Volume slider */}
-      <div className="flex items-center gap-3 flex-1 max-w-md">
+      {/* Center: Master Output Bus (Canvas VU + Mute + StudioFader) */}
+      <div className="flex items-center gap-3 flex-1 max-w-xl">
+        <CanvasVuMeter width={128} height={18} segments={22} />
+
+        <div className="h-6 w-px bg-chassis-700 shrink-0" />
+
         <button
           type="button"
           onClick={handleToggleMute}
-          title={masterVolume === 0 ? "Reativar som" : "Silenciar Master"}
-          className="p-1.5 rounded-md text-zinc-400 hover:text-zinc-100 hover:bg-white/5 transition-colors"
+          title={isMuted ? "Reativar saída Master" : "Silenciar saída Master"}
+          aria-pressed={isMuted}
+          className={`w-7 h-7 rounded-[3px] border flex items-center justify-center shrink-0 transition-colors duration-75 ${
+            isMuted
+              ? "bg-signal-red/20 border-signal-red text-signal-red"
+              : "bg-chassis-800 border-chassis-700 text-ink-secondary hover:text-ink-primary hover:border-chassis-600"
+          }`}
         >
-          {masterVolume === 0 ? (
-            <VolumeX className="w-4 h-4 text-rose-400" />
+          {isMuted ? (
+            <VolumeX className="w-3.5 h-3.5" />
           ) : (
-            <Volume2 className="w-4 h-4 text-indigo-400" />
+            <Volume2 className="w-3.5 h-3.5" />
           )}
         </button>
 
-        <div className="flex-1 flex flex-col gap-1">
-          <div className="flex items-center justify-between text-[11px]">
-            <span className="text-zinc-400 font-medium">
-              Volume Master (Voicepad)
+        <div className="flex-1 flex flex-col gap-0.5 min-w-[140px]">
+          <div className="flex items-center justify-between text-[10px] leading-none">
+            <span className="font-mono uppercase tracking-[0.08em] text-ink-muted">
+              MASTER OUT
             </span>
-            <span className="font-mono text-zinc-300 tabular-nums">
-              {masterPercent}%
+            <span className="font-mono tabular-nums text-ink-primary">
+              {formatDb(masterDb)}
             </span>
           </div>
-          <input
-            type="range"
+          <StudioFader
+            value={masterVolume}
             min={0}
-            max={150}
-            step={1}
-            value={masterPercent}
-            onChange={(e) => void setMasterVolume(Number(e.target.value) / 100)}
-            aria-label="Volume Master do Voicepad"
-            className="studio-slider w-full"
+            max={1.5}
+            step={0.01}
+            defaultValue={1.0}
+            unityValue={1.0}
+            orientation="horizontal"
+            label="Volume Master do Voicepad"
+            accentColor={masterVolume > 1.02 ? "#EAB308" : "#F59E0B"}
+            onChange={(val) => void setMasterVolume(val)}
           />
         </div>
       </div>
 
-      {/* Right: Audio Output Device Selector */}
-      <div className="flex items-center gap-2 min-w-[260px] max-w-[340px]">
-        <Speaker className="w-4 h-4 text-zinc-400 shrink-0" />
-        <select
-          value={activeDeviceName ?? ""}
-          onChange={(e) => void setOutputDevice(e.target.value)}
-          aria-label="Dispositivo de saída de áudio"
-          className="flex-1 min-w-0 bg-studio-950 border border-white/10 rounded-lg px-2.5 py-1.5 text-xs text-zinc-200 focus:outline-none focus:border-indigo-500/70 truncate"
-        >
-          {devices.length === 0 && (
-            <option value="">Nenhum dispositivo detectado</option>
-          )}
-          {devices.map((dev) => (
-            <option key={dev.name} value={dev.name}>
-              {dev.isDefault ? `★ ${dev.name} (Padrão)` : dev.name}
-            </option>
-          ))}
-        </select>
+      {/* Right: Output Device Routing */}
+      <div className="flex items-center gap-1.5 min-w-[240px] max-w-[320px] shrink-0">
+        <div className="flex items-center gap-1.5 px-2 h-8 bg-well border border-chassis-700 rounded-[3px] flex-1 min-w-0">
+          <Speaker className="w-3.5 h-3.5 text-ink-muted shrink-0" />
+          <select
+            value={activeDeviceName ?? ""}
+            onChange={(e) => void setOutputDevice(e.target.value)}
+            aria-label="Dispositivo de saída de áudio"
+            className="flex-1 min-w-0 bg-transparent text-[11px] text-ink-primary focus:outline-none truncate cursor-pointer"
+          >
+            {devices.length === 0 && (
+              <option value="" className="bg-chassis-900">
+                Nenhum dispositivo detectado
+              </option>
+            )}
+            {devices.map((dev) => (
+              <option key={dev.name} value={dev.name} className="bg-chassis-900">
+                {dev.isDefault ? `${dev.name} (Padrão)` : dev.name}
+              </option>
+            ))}
+          </select>
+        </div>
+
         <button
           type="button"
           onClick={() => void refreshDevices()}
-          title="Recarregar dispositivos de áudio"
-          className="p-1.5 rounded-lg border border-white/10 bg-studio-950 text-zinc-400 hover:text-zinc-100 hover:border-white/20 transition-colors"
+          title="Recarregar dispositivos de saída"
+          className="w-8 h-8 rounded-[3px] border border-chassis-700 bg-chassis-800 text-ink-secondary hover:text-ink-primary hover:border-chassis-600 flex items-center justify-center shrink-0 transition-colors duration-75"
         >
           <RefreshCw className="w-3.5 h-3.5" />
         </button>

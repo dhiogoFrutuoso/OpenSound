@@ -5,6 +5,7 @@ use std::sync::Mutex;
 use tauri::{AppHandle, Manager};
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut};
 
+use crate::error::{AppError, AppResult};
 use crate::models::SoundItem;
 use crate::storage;
 use crate::AppState;
@@ -13,6 +14,12 @@ use crate::AppState;
 pub struct HotkeyManager {
     /// Maps parsed OS shortcut -> `SoundItem.id`.
     bindings: Mutex<HashMap<Shortcut, String>>,
+}
+
+impl Default for HotkeyManager {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl HotkeyManager {
@@ -49,13 +56,13 @@ impl HotkeyManager {
     }
 
     /// Validates, registers, and binds a global shortcut for a specific sound item.
-    /// Pass `None` to clear an existing binding.
+    /// Rolls back cleanly to the previous binding if Windows rejects registration.
     pub fn set_item_hotkey(
         &self,
         app: &AppHandle,
         item_id: &str,
         new_hotkey: Option<&str>,
-    ) -> Result<Option<String>, String> {
+    ) -> AppResult<Option<String>> {
         let normalized = new_hotkey
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
@@ -63,7 +70,7 @@ impl HotkeyManager {
         let parsed_new = match &normalized {
             Some(s) => Some(
                 s.parse::<Shortcut>()
-                    .map_err(|e| format!("Atalho inválido '{}': {}", s, e))?,
+                    .map_err(|e| AppError::Hotkey(format!("Atalho inválido '{s}': {e}")))?,
             ),
             None => None,
         };
@@ -71,43 +78,42 @@ impl HotkeyManager {
         let mut guard = self
             .bindings
             .lock()
-            .map_err(|_| "Gerenciador de atalhos temporariamente bloqueado".to_string())?;
+            .map_err(|_| AppError::LockPoisoned("hotkeys"))?;
 
         // Check conflict with another sound pad
         if let Some(target_sc) = parsed_new {
             if let Some(owner_id) = guard.get(&target_sc) {
                 if owner_id != item_id {
-                    return Err(format!(
-                        "O atalho '{}' já está em uso por outro som.",
+                    return Err(AppError::Hotkey(format!(
+                        "O atalho '{}' já está em uso por outro efeito.",
                         normalized.as_deref().unwrap_or_default()
-                    ));
+                    )));
                 }
             }
         }
 
-        // Remove previous shortcut bound to this item
         let previous: Option<Shortcut> = guard
             .iter()
             .find_map(|(&sc, id)| if id == item_id { Some(sc) } else { None });
 
+        // Register the new shortcut BEFORE removing the old one (unless identical)
+        if let Some(target_sc) = parsed_new {
+            if Some(target_sc) != previous && !guard.contains_key(&target_sc) {
+                app.global_shortcut().register(target_sc).map_err(|e| {
+                    AppError::Hotkey(format!(
+                        "Não foi possível registrar o atalho global '{}': {e}",
+                        normalized.as_deref().unwrap_or_default()
+                    ))
+                })?;
+                guard.insert(target_sc, item_id.to_string());
+            }
+        }
+
+        // Remove previous shortcut bound to this item once the new one succeeded
         if let Some(prev_sc) = previous {
             if Some(prev_sc) != parsed_new {
                 let _ = app.global_shortcut().unregister(prev_sc);
                 guard.remove(&prev_sc);
-            }
-        }
-
-        // Register the new shortcut globally with Windows
-        if let Some(target_sc) = parsed_new {
-            if !guard.contains_key(&target_sc) {
-                app.global_shortcut().register(target_sc).map_err(|e| {
-                    format!(
-                        "Não foi possível registrar o atalho global '{}': {}",
-                        normalized.as_deref().unwrap_or_default(),
-                        e
-                    )
-                })?;
-                guard.insert(target_sc, item_id.to_string());
             }
         }
 

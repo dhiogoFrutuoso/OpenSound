@@ -9,7 +9,7 @@ pub enum AudioCategory {
 }
 
 impl AudioCategory {
-    pub fn folder_name(&self) -> &'static str {
+    pub fn folder_name(self) -> &'static str {
         match self {
             AudioCategory::Efeitos => "efeitos",
             AudioCategory::Sons => "sons",
@@ -18,7 +18,7 @@ impl AudioCategory {
 }
 
 /// Persisted user configuration stored at `%APPDATA%\OpenSound\config.json`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppConfig {
     pub library_dir: String,
@@ -27,7 +27,7 @@ pub struct AppConfig {
 }
 
 /// Hot cue metadata prepared for Phase 3 (DJ Deck integration).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HotCue {
     pub index: u8,
@@ -38,7 +38,7 @@ pub struct HotCue {
 
 /// Metadata for a single audio item in `library.json`.
 /// `relative_path` is strictly relative to `config.library_dir` (e.g. `efeitos/boom.mp3`).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SoundItem {
     pub id: String,
@@ -98,6 +98,14 @@ pub struct VoiceStateEvent {
     pub preview: PreviewState,
 }
 
+/// Lock-free stereo peak levels emitted to the `<CanvasVuMeter />` at ~30 Hz when active.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MeterPayload {
+    pub peak_l: f32,
+    pub peak_r: f32,
+}
+
 /// Verification status for `yt-dlp.exe` and `ffmpeg.exe`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -109,7 +117,7 @@ pub struct BinaryStatus {
     pub bin_dir: String,
 }
 
-/// Progress update emitted while downloading `yt-dlp` / `ffmpeg`.
+/// Progress update streamed via Tauri `Channel` while installing `yt-dlp` / `ffmpeg`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BinaryProgressEvent {
@@ -143,7 +151,7 @@ pub struct YouTubeDownloadRequest {
     pub end_time: Option<String>,
 }
 
-/// Progress update emitted during YouTube or MyInstants downloads.
+/// Progress update streamed via Tauri `Channel` during YouTube or MyInstants downloads.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DownloadProgressEvent {
@@ -155,7 +163,7 @@ pub struct DownloadProgressEvent {
 }
 
 /// Scraped button item from MyInstants search.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MyInstantsResult {
     pub title: String,

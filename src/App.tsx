@@ -10,20 +10,13 @@ import { MixerTab } from "./components/tabs/MixerTab";
 import { SettingsTab } from "./components/tabs/SettingsTab";
 import { VoicepadTab } from "./components/tabs/VoicepadTab";
 import { useAppStore } from "./store/useAppStore";
-import type {
-  BinaryProgressEvent,
-  SoundItem,
-  VoiceStateEvent,
-} from "./types";
+import type { SoundItem, VoiceStateEvent } from "./types";
 
 export const App: React.FC = () => {
   const activeTab = useAppStore((s) => s.activeTab);
   const initialize = useAppStore((s) => s.initialize);
   const setItemsFromEvent = useAppStore((s) => s.setItemsFromEvent);
   const setVoiceStateFromEvent = useAppStore((s) => s.setVoiceStateFromEvent);
-  const setBinaryProgressFromEvent = useAppStore(
-    (s) => s.setBinaryProgressFromEvent
-  );
 
   useEffect(() => {
     void initialize();
@@ -39,30 +32,17 @@ export const App: React.FC = () => {
       }
     );
 
-    const unlistenBinaries = listen<BinaryProgressEvent>(
-      "binaries:progress",
-      (event) => {
-        setBinaryProgressFromEvent(event.payload);
-      }
-    );
-
     return () => {
       void unlistenLibrary.then((fn) => fn());
       void unlistenVoice.then((fn) => fn());
-      void unlistenBinaries.then((fn) => fn());
     };
-  }, [
-    initialize,
-    setItemsFromEvent,
-    setVoiceStateFromEvent,
-    setBinaryProgressFromEvent,
-  ]);
+  }, [initialize, setItemsFromEvent, setVoiceStateFromEvent]);
 
   return (
-    <div className="h-screen w-screen flex flex-col bg-studio-950 text-zinc-100 overflow-hidden">
+    <div className="h-screen w-screen flex flex-col bg-chassis-950 text-ink-primary overflow-hidden">
       <TopNav />
 
-      <main className="flex-1 min-h-0 overflow-hidden bg-studio-950">
+      <main className="flex-1 min-h-0 overflow-hidden bg-chassis-950">
         {activeTab === "mixador" && <MixerTab />}
         {activeTab === "voicepad" && <VoicepadTab />}
         {activeTab === "dj" && <DjPanelTab />}
@@ -71,7 +51,6 @@ export const App: React.FC = () => {
 
       <GlobalFooter />
 
-      {/* Global Modals & Notifications */}
       <DownloadModal />
       <ChangeLibraryDirModal />
       <ToastStack />

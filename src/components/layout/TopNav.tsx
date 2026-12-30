@@ -5,7 +5,6 @@ import {
   Grid2x2,
   Settings,
   Sliders,
-  Waves,
 } from "lucide-react";
 import { useAppStore } from "../../store/useAppStore";
 import type { AppTab } from "../../types";
@@ -14,13 +13,13 @@ interface NavTabItem {
   id: AppTab;
   label: string;
   icon: React.ComponentType<{ className?: string }>;
-  badge?: string;
+  phaseTag?: string;
 }
 
 const NAV_TABS: NavTabItem[] = [
-  { id: "mixador", label: "Mixador", icon: Sliders, badge: "Fase 2" },
+  { id: "mixador", label: "Mixador", icon: Sliders, phaseTag: "F2" },
   { id: "voicepad", label: "Voicepad", icon: Grid2x2 },
-  { id: "dj", label: "Painel DJ", icon: Disc3, badge: "Fase 3" },
+  { id: "dj", label: "Painel DJ", icon: Disc3, phaseTag: "F3" },
   { id: "configuracoes", label: "Configurações", icon: Settings },
 ];
 
@@ -34,29 +33,37 @@ export const TopNav: React.FC = () => {
   );
 
   return (
-    <header className="h-14 shrink-0 border-b border-white/10 bg-studio-900/95 backdrop-blur px-4 flex items-center justify-between gap-4">
-      {/* Brand */}
-      <div className="flex items-center gap-2.5 min-w-[170px]">
-        <div className="w-8 h-8 rounded-lg bg-indigo-500/15 border border-indigo-400/30 flex items-center justify-center text-indigo-400">
-          <Waves className="w-4 h-4" />
+    <header className="h-12 shrink-0 border-b border-chassis-700 bg-chassis-900 px-3.5 flex items-center justify-between gap-4">
+      {/* Brand Rack Plate */}
+      <div className="flex items-center gap-2.5 min-w-[180px]">
+        <div className="w-7 h-7 rounded-[3px] bg-chassis-800 border border-chassis-600 flex items-center justify-center shrink-0">
+          <svg
+            width="16"
+            height="16"
+            viewBox="0 0 16 16"
+            fill="none"
+            aria-hidden="true"
+          >
+            <rect x="2" y="9" width="2" height="5" fill="#9BA3B4" />
+            <rect x="6" y="4" width="2" height="10" fill="#F59E0B" />
+            <rect x="10" y="6" width="2" height="8" fill="#E8ECF1" />
+            <rect x="14" y="2" width="1.5" height="12" fill="#38BDF8" />
+          </svg>
         </div>
-        <div className="leading-tight">
-          <div className="flex items-center gap-1.5">
-            <span className="font-semibold text-sm tracking-tight text-zinc-100">
-              OpenSound
-            </span>
-            <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-white/5 text-zinc-400 border border-white/10">
-              v0.1.0
-            </span>
-          </div>
-          <p className="text-[11px] text-zinc-500">Audio Studio</p>
+        <div className="flex items-baseline gap-2 leading-none">
+          <span className="font-semibold text-[13px] tracking-tight text-ink-primary">
+            OpenSound
+          </span>
+          <span className="text-[10px] font-mono tabular-nums text-ink-muted">
+            v0.1.0
+          </span>
         </div>
       </div>
 
-      {/* Primary 4-tab navigation */}
+      {/* Console Mode Selector */}
       <nav
-        aria-label="Navegação principal"
-        className="flex items-center gap-1 bg-studio-950/90 p-1 rounded-xl border border-white/10"
+        aria-label="Módulos do OpenSound"
+        className="flex items-center bg-well border border-chassis-700 rounded-[3px] p-0.5"
       >
         {NAV_TABS.map((tab) => {
           const Icon = tab.icon;
@@ -66,21 +73,25 @@ export const TopNav: React.FC = () => {
               key={tab.id}
               type="button"
               onClick={() => setActiveTab(tab.id)}
-              className={`flex items-center gap-2 px-3.5 py-1.5 rounded-lg text-xs font-medium transition-all ${
+              aria-current={isActive ? "page" : undefined}
+              className={`relative flex items-center gap-1.5 px-3 py-1 rounded-[2px] text-[12px] font-medium transition-colors duration-75 ${
                 isActive
-                  ? "bg-studio-800 text-zinc-50 shadow-sm border border-white/10"
-                  : "text-zinc-400 hover:text-zinc-200 hover:bg-white/[0.04] border border-transparent"
+                  ? "bg-chassis-800 text-ink-primary border border-chassis-600"
+                  : "text-ink-secondary hover:text-ink-primary border border-transparent"
               }`}
             >
+              {isActive && (
+                <span className="absolute top-0 left-2 right-2 h-[2px] bg-signal-amber" />
+              )}
               <Icon
                 className={`w-3.5 h-3.5 ${
-                  isActive ? "text-indigo-400" : "text-zinc-500"
+                  isActive ? "text-signal-amber" : "text-ink-muted"
                 }`}
               />
               <span>{tab.label}</span>
-              {tab.badge && (
-                <span className="text-[10px] px-1.5 py-0.2 rounded bg-white/5 text-zinc-500 font-normal">
-                  {tab.badge}
+              {tab.phaseTag && (
+                <span className="text-[9px] font-mono tabular-nums px-1 py-px bg-chassis-950 border border-chassis-700 text-ink-muted rounded-[2px]">
+                  {tab.phaseTag}
                 </span>
               )}
             </button>
@@ -88,24 +99,29 @@ export const TopNav: React.FC = () => {
         })}
       </nav>
 
-      {/* Right actions */}
-      <div className="flex items-center gap-3 min-w-[170px] justify-end">
-        {activeVoicesCount > 0 && (
-          <div className="flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-emerald-500/10 border border-emerald-500/25 text-emerald-400 text-[11px] font-medium">
-            <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
-            <span>
-              {activeVoicesCount}{" "}
-              {activeVoicesCount === 1 ? "voz ativa" : "vozes ativas"}
-            </span>
-          </div>
-        )}
+      {/* Right Status & Action */}
+      <div className="flex items-center gap-2.5 min-w-[180px] justify-end">
+        <div
+          className="flex items-center gap-1.5 px-2 py-1 bg-well border border-chassis-700 rounded-[3px]"
+          title="Vozes ativas no motor de áudio"
+        >
+          <span
+            className={`w-1.5 h-1.5 rounded-full ${
+              activeVoicesCount > 0 ? "bg-signal-green" : "bg-chassis-600"
+            }`}
+          />
+          <span className="text-[10px] font-mono tabular-nums text-ink-secondary">
+            {activeVoicesCount.toString().padStart(2, "0")} VOZ
+          </span>
+        </div>
+
         <button
           type="button"
           onClick={() => setDownloadModalOpen(true)}
-          className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-indigo-500 hover:bg-indigo-400 active:bg-indigo-600 text-white text-xs font-semibold transition-colors shadow-sm"
+          className="flex items-center gap-1.5 px-3 py-1.5 rounded-[3px] bg-signal-amber hover:bg-[#fbbf24] active:bg-[#d97706] text-chassis-950 text-[12px] font-semibold transition-colors duration-75"
         >
           <Download className="w-3.5 h-3.5" />
-          <span>+ Baixar Som</span>
+          <span>Baixar Som</span>
         </button>
       </div>
     </header>

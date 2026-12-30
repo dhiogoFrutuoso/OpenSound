@@ -41,120 +41,125 @@ export const SettingsTab: React.FC = () => {
     (!binaryStatus.ytDlpInstalled || !binaryStatus.ffmpegInstalled);
 
   return (
-    <div className="h-full overflow-y-auto p-6">
-      <div className="max-w-4xl mx-auto space-y-6">
-        <div>
-          <h2 className="text-base font-semibold text-zinc-100">
-            Configurações do OpenSound
-          </h2>
-          <p className="text-xs text-zinc-400 mt-0.5">
-            Gerencie a pasta da biblioteca viva, binários de download e o motor
-            de áudio de baixa latência.
-          </p>
+    <div className="h-full overflow-y-auto p-4">
+      <div className="max-w-4xl mx-auto space-y-4">
+        <div className="border-b border-chassis-700 pb-2.5 flex items-baseline justify-between gap-4">
+          <div>
+            <h1 className="text-[14px] font-semibold text-ink-primary">
+              Configurações do Sistema
+            </h1>
+            <p className="text-[12px] text-ink-muted mt-0.5">
+              Diretório da biblioteca viva, binários de extração e motor de
+              áudio lock-free.
+            </p>
+          </div>
+          <span className="text-[10px] font-mono text-ink-muted">
+            %APPDATA%\OpenSound\
+          </span>
         </div>
 
-        {/* CARD 1: Biblioteca Viva & Pasta de Downloads */}
-        <section className="rounded-2xl bg-studio-900/90 border border-white/10 p-5 space-y-4">
-          <div className="flex items-start justify-between gap-4">
-            <div className="flex items-center gap-3">
-              <div className="w-9 h-9 rounded-xl bg-indigo-500/15 border border-indigo-400/30 flex items-center justify-center text-indigo-400">
-                <FolderCog className="w-4 h-4" />
+        {/* MODULE 1: Live Library Directory & Watcher */}
+        <section className="rounded-[4px] bg-chassis-900 border border-chassis-700 overflow-hidden">
+          <div className="px-4 py-2.5 border-b border-chassis-700 bg-chassis-950 flex items-center justify-between gap-3">
+            <div className="flex items-center gap-2">
+              <FolderCog className="w-3.5 h-3.5 text-signal-amber" />
+              <h2 className="text-[11px] font-mono uppercase tracking-[0.08em] text-ink-primary font-semibold">
+                Biblioteca Viva e Monitoramento
+              </h2>
+            </div>
+
+            <div className="flex items-center gap-1.5 text-[10px] font-mono text-signal-green">
+              <span className="w-1.5 h-1.5 rounded-full bg-signal-green" />
+              <span>WATCHER ATIVO</span>
+            </div>
+          </div>
+
+          <div className="p-4 space-y-3">
+            <div className="rounded-[3px] bg-well border border-chassis-700 p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div className="min-w-0">
+                <span className="text-[9px] font-mono uppercase tracking-[0.08em] text-ink-muted">
+                  Diretório da Biblioteca (config.json)
+                </span>
+                <p className="font-mono text-[12px] text-ink-primary break-all mt-0.5">
+                  {config?.libraryDir ?? "Carregando..."}
+                </p>
               </div>
-              <div>
-                <h3 className="text-sm font-semibold text-zinc-100">
-                  Pasta da Biblioteca & Monitoramento em Tempo Real
-                </h3>
-                <p className="text-xs text-zinc-400">
-                  Qualquer arquivo <code>.mp3</code>, <code>.wav</code>,{" "}
-                  <code>.ogg</code> ou <code>.flac</code> adicionado manualmente
-                  em <code>/efeitos</code> ou <code>/sons</code> aparece
-                  instantaneamente.
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => void pickLibraryDirectory()}
+                  className="px-3 py-1.5 rounded-[3px] bg-signal-amber hover:bg-[#fbbf24] text-chassis-950 text-[12px] font-semibold"
+                >
+                  Alterar pasta...
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void openLibraryInExplorer()}
+                  className="flex items-center gap-1.5 px-3 py-1.5 rounded-[3px] bg-chassis-800 hover:bg-chassis-700 border border-chassis-600 text-ink-primary text-[12px] font-medium"
+                >
+                  <ExternalLink className="w-3.5 h-3.5" />
+                  <span>Abrir pasta</span>
+                </button>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+              <div className="rounded-[3px] bg-chassis-950 border border-chassis-700 p-2.5">
+                <p className="text-[10px] font-mono uppercase text-ink-muted">
+                  /efeitos (RAM)
+                </p>
+                <p className="text-[14px] font-mono tabular-nums font-semibold text-ink-primary mt-0.5">
+                  {sfxCount} pad(s)
+                </p>
+              </div>
+              <div className="rounded-[3px] bg-chassis-950 border border-chassis-700 p-2.5">
+                <p className="text-[10px] font-mono uppercase text-ink-muted">
+                  /sons (Streaming)
+                </p>
+                <p className="text-[14px] font-mono tabular-nums font-semibold text-ink-primary mt-0.5">
+                  {songsCount} faixa(s)
+                </p>
+              </div>
+              <div className="rounded-[3px] bg-chassis-950 border border-chassis-700 p-2.5">
+                <p className="text-[10px] font-mono uppercase text-ink-muted">
+                  Metadados Portáteis
+                </p>
+                <p className="text-[11px] font-mono text-signal-blue mt-1">
+                  library.json (relativo)
                 </p>
               </div>
             </div>
 
-            <span className="shrink-0 inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-emerald-500/10 border border-emerald-500/25 text-emerald-400 text-[11px] font-medium">
-              <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
-              Watcher ativo
-            </span>
-          </div>
-
-          <div className="rounded-xl bg-studio-950 border border-white/10 p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-            <div className="min-w-0">
-              <span className="text-[10px] uppercase tracking-wider text-zinc-500">
-                Diretório atual (salvo em %APPDATA%\OpenSound\config.json)
-              </span>
-              <p className="font-mono text-xs text-zinc-100 break-all mt-0.5">
-                {config?.libraryDir ?? "Carregando..."}
-              </p>
-            </div>
-            <div className="flex items-center gap-2 shrink-0">
-              <button
-                type="button"
-                onClick={() => void pickLibraryDirectory()}
-                className="px-3.5 py-2 rounded-lg bg-indigo-500 hover:bg-indigo-400 text-white text-xs font-semibold transition-colors"
-              >
-                Alterar pasta...
-              </button>
-              <button
-                type="button"
-                onClick={() => void openLibraryInExplorer()}
-                className="flex items-center gap-1.5 px-3 py-2 rounded-lg bg-studio-850 hover:bg-studio-800 border border-white/10 text-zinc-200 text-xs font-medium transition-colors"
-              >
-                <ExternalLink className="w-3.5 h-3.5" />
-                <span>Abrir pasta no Explorador</span>
-              </button>
-            </div>
-          </div>
-
-          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
-            <div className="rounded-xl bg-studio-950/70 border border-white/5 p-3">
-              <p className="text-[11px] text-zinc-500">Subpasta /efeitos</p>
-              <p className="text-sm font-semibold text-zinc-100 mt-0.5">
-                {sfxCount} pad(s) em RAM
-              </p>
-            </div>
-            <div className="rounded-xl bg-studio-950/70 border border-white/5 p-3">
-              <p className="text-[11px] text-zinc-500">Subpasta /sons</p>
-              <p className="text-sm font-semibold text-zinc-100 mt-0.5">
-                {songsCount} faixa(s) / beat(s)
-              </p>
-            </div>
-            <div className="rounded-xl bg-studio-950/70 border border-white/5 p-3">
-              <p className="text-[11px] text-zinc-500">Metadados portáteis</p>
-              <p className="text-xs font-mono text-indigo-300 mt-1">
-                library.json (caminhos relativos)
-              </p>
-            </div>
+            <p className="text-[11px] text-ink-muted">
+              Arquivos <code className="font-mono text-ink-secondary">.mp3</code>
+              , <code className="font-mono text-ink-secondary">.wav</code>,{" "}
+              <code className="font-mono text-ink-secondary">.ogg</code> e{" "}
+              <code className="font-mono text-ink-secondary">.flac</code>{" "}
+              colocados manualmente em{" "}
+              <code className="font-mono text-ink-secondary">/efeitos</code> ou{" "}
+              <code className="font-mono text-ink-secondary">/sons</code> são
+              sincronizados automaticamente.
+            </p>
           </div>
         </section>
 
-        {/* CARD 2: Binários Externos (yt-dlp & ffmpeg) */}
-        <section className="rounded-2xl bg-studio-900/90 border border-white/10 p-5 space-y-4">
-          <div className="flex flex-wrap items-center justify-between gap-3">
-            <div className="flex items-center gap-3">
-              <div className="w-9 h-9 rounded-xl bg-amber-500/15 border border-amber-400/30 flex items-center justify-center text-amber-400">
-                <HardDrive className="w-4 h-4" />
-              </div>
-              <div>
-                <h3 className="text-sm font-semibold text-zinc-100">
-                  Binários de Download (YouTube & Recorte)
-                </h3>
-                <p className="text-xs text-zinc-400">
-                  Verifica <code>yt-dlp.exe</code> e <code>ffmpeg.exe</code> em{" "}
-                  <code>%APPDATA%\OpenSound\bin\</code> ou no{" "}
-                  <code>PATH</code> do Windows.
-                </p>
-              </div>
+        {/* MODULE 2: External CLI Binaries */}
+        <section className="rounded-[4px] bg-chassis-900 border border-chassis-700 overflow-hidden">
+          <div className="px-4 py-2.5 border-b border-chassis-700 bg-chassis-950 flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-center gap-2">
+              <HardDrive className="w-3.5 h-3.5 text-signal-blue" />
+              <h2 className="text-[11px] font-mono uppercase tracking-[0.08em] text-ink-primary font-semibold">
+                Binários de Extração (yt-dlp &amp; FFmpeg)
+              </h2>
             </div>
 
             <div className="flex items-center gap-2">
               <button
                 type="button"
                 onClick={() => void checkBinaries()}
-                className="flex items-center gap-1.5 px-3 py-2 rounded-lg bg-studio-850 hover:bg-studio-800 border border-white/10 text-zinc-300 text-xs font-medium"
+                className="flex items-center gap-1.5 px-2.5 py-1 rounded-[3px] bg-chassis-800 hover:bg-chassis-700 border border-chassis-600 text-ink-secondary hover:text-ink-primary text-[11px] font-medium"
               >
-                <RefreshCw className="w-3.5 h-3.5" />
+                <RefreshCw className="w-3 h-3" />
                 <span>Verificar</span>
               </button>
 
@@ -163,12 +168,12 @@ export const SettingsTab: React.FC = () => {
                   type="button"
                   disabled={installingBinaries}
                   onClick={() => void installBinaries()}
-                  className="flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-amber-500 hover:bg-amber-400 text-studio-950 text-xs font-semibold disabled:opacity-60"
+                  className="flex items-center gap-1.5 px-3 py-1 rounded-[3px] bg-signal-amber hover:bg-[#fbbf24] text-chassis-950 text-[11px] font-semibold disabled:opacity-50"
                 >
                   {installingBinaries ? (
-                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    <Loader2 className="w-3 h-3 animate-spin" />
                   ) : (
-                    <Download className="w-3.5 h-3.5" />
+                    <Download className="w-3 h-3" />
                   )}
                   <span>
                     {installingBinaries
@@ -180,108 +185,118 @@ export const SettingsTab: React.FC = () => {
             </div>
           </div>
 
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-            {/* yt-dlp card */}
-            <div className="rounded-xl bg-studio-950 border border-white/10 p-3.5 flex items-start gap-3">
-              {binaryStatus?.ytDlpInstalled ? (
-                <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" />
-              ) : (
-                <XCircle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
-              )}
-              <div className="min-w-0">
-                <p className="text-xs font-semibold text-zinc-100">
-                  yt-dlp.exe{" "}
-                  <span
-                    className={`ml-1.5 text-[10px] font-medium px-1.5 py-0.5 rounded ${
-                      binaryStatus?.ytDlpInstalled
-                        ? "bg-emerald-500/15 text-emerald-300"
-                        : "bg-amber-500/15 text-amber-300"
-                    }`}
-                  >
-                    {binaryStatus?.ytDlpInstalled ? "Instalado" : "Ausente"}
-                  </span>
-                </p>
-                <p className="text-[11px] font-mono text-zinc-500 break-all mt-1">
-                  {binaryStatus?.ytDlpPath ??
-                    "Clique em 'Instalar automaticamente' para baixar a build oficial."}
-                </p>
+          <div className="p-4 space-y-3">
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+              {/* yt-dlp */}
+              <div className="rounded-[3px] bg-well border border-chassis-700 p-3 flex items-start gap-2.5">
+                {binaryStatus?.ytDlpInstalled ? (
+                  <CheckCircle2 className="w-4 h-4 text-signal-green shrink-0 mt-0.5" />
+                ) : (
+                  <XCircle className="w-4 h-4 text-signal-yellow shrink-0 mt-0.5" />
+                )}
+                <div className="min-w-0">
+                  <div className="flex items-center gap-2">
+                    <span className="text-[12px] font-mono font-semibold text-ink-primary">
+                      yt-dlp.exe
+                    </span>
+                    <span
+                      className={`text-[9px] font-mono uppercase px-1.5 py-0.5 rounded-[2px] border ${
+                        binaryStatus?.ytDlpInstalled
+                          ? "border-signal-green/40 text-signal-green bg-chassis-900"
+                          : "border-signal-yellow/40 text-signal-yellow bg-chassis-900"
+                      }`}
+                    >
+                      {binaryStatus?.ytDlpInstalled ? "Pronto" : "Ausente"}
+                    </span>
+                  </div>
+                  <p className="text-[10px] font-mono text-ink-muted break-all mt-1">
+                    {binaryStatus?.ytDlpPath ??
+                      "Instalação automática em %APPDATA%\\OpenSound\\bin\\"}
+                  </p>
+                </div>
+              </div>
+
+              {/* ffmpeg */}
+              <div className="rounded-[3px] bg-well border border-chassis-700 p-3 flex items-start gap-2.5">
+                {binaryStatus?.ffmpegInstalled ? (
+                  <CheckCircle2 className="w-4 h-4 text-signal-green shrink-0 mt-0.5" />
+                ) : (
+                  <XCircle className="w-4 h-4 text-signal-yellow shrink-0 mt-0.5" />
+                )}
+                <div className="min-w-0">
+                  <div className="flex items-center gap-2">
+                    <span className="text-[12px] font-mono font-semibold text-ink-primary">
+                      ffmpeg.exe
+                    </span>
+                    <span
+                      className={`text-[9px] font-mono uppercase px-1.5 py-0.5 rounded-[2px] border ${
+                        binaryStatus?.ffmpegInstalled
+                          ? "border-signal-green/40 text-signal-green bg-chassis-900"
+                          : "border-signal-yellow/40 text-signal-yellow bg-chassis-900"
+                      }`}
+                    >
+                      {binaryStatus?.ffmpegInstalled ? "Pronto" : "Ausente"}
+                    </span>
+                  </div>
+                  <p className="text-[10px] font-mono text-ink-muted break-all mt-1">
+                    {binaryStatus?.ffmpegPath ??
+                      "Necessário para MP3 e recortes por timestamp."}
+                  </p>
+                </div>
               </div>
             </div>
 
-            {/* ffmpeg card */}
-            <div className="rounded-xl bg-studio-950 border border-white/10 p-3.5 flex items-start gap-3">
-              {binaryStatus?.ffmpegInstalled ? (
-                <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" />
-              ) : (
-                <XCircle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
-              )}
-              <div className="min-w-0">
-                <p className="text-xs font-semibold text-zinc-100">
-                  ffmpeg.exe{" "}
-                  <span
-                    className={`ml-1.5 text-[10px] font-medium px-1.5 py-0.5 rounded ${
-                      binaryStatus?.ffmpegInstalled
-                        ? "bg-emerald-500/15 text-emerald-300"
-                        : "bg-amber-500/15 text-amber-300"
-                    }`}
-                  >
-                    {binaryStatus?.ffmpegInstalled ? "Instalado" : "Ausente"}
+            {installingBinaries && binaryProgress && (
+              <div className="rounded-[3px] bg-well border border-signal-amber/40 p-3 space-y-1.5">
+                <div className="flex justify-between text-[11px] font-mono">
+                  <span className="text-ink-primary">
+                    {binaryProgress.message}
                   </span>
-                </p>
-                <p className="text-[11px] font-mono text-zinc-500 break-all mt-1">
-                  {binaryStatus?.ffmpegPath ??
-                    "Necessário para conversão MP3 e recortes de início/fim no YouTube."}
-                </p>
+                  <span className="tabular-nums text-signal-amber">
+                    {Math.round(binaryProgress.percent)}%
+                  </span>
+                </div>
+                <div className="w-full h-1.5 bg-chassis-900 border border-chassis-700 overflow-hidden">
+                  <div
+                    className="h-full bg-signal-amber transition-all duration-100"
+                    style={{ width: `${Math.max(4, binaryProgress.percent)}%` }}
+                  />
+                </div>
               </div>
-            </div>
+            )}
           </div>
-
-          {installingBinaries && binaryProgress && (
-            <div className="rounded-xl bg-studio-950 border border-amber-500/30 p-3.5 space-y-1.5">
-              <div className="flex justify-between text-xs">
-                <span className="text-amber-200">{binaryProgress.message}</span>
-                <span className="font-mono text-amber-300">
-                  {Math.round(binaryProgress.percent)}%
-                </span>
-              </div>
-              <div className="w-full h-1.5 rounded-full bg-white/10 overflow-hidden">
-                <div
-                  className="h-full bg-amber-400 transition-all duration-200"
-                  style={{ width: `${Math.max(4, binaryProgress.percent)}%` }}
-                />
-              </div>
-            </div>
-          )}
         </section>
 
-        {/* CARD 3: Motor de Áudio & Dispositivo */}
-        <section className="rounded-2xl bg-studio-900/90 border border-white/10 p-5 space-y-4">
-          <div className="flex items-center gap-3">
-            <div className="w-9 h-9 rounded-xl bg-emerald-500/15 border border-emerald-400/30 flex items-center justify-center text-emerald-400">
-              <Cpu className="w-4 h-4" />
+        {/* MODULE 3: Real-Time Lock-Free Audio Engine */}
+        <section className="rounded-[4px] bg-chassis-900 border border-chassis-700 overflow-hidden">
+          <div className="px-4 py-2.5 border-b border-chassis-700 bg-chassis-950 flex items-center justify-between gap-3">
+            <div className="flex items-center gap-2">
+              <Cpu className="w-3.5 h-3.5 text-signal-green" />
+              <h2 className="text-[11px] font-mono uppercase tracking-[0.08em] text-ink-primary font-semibold">
+                Motor de Áudio Lock-Free (CPAL + ringbuf + Symphonia)
+              </h2>
             </div>
-            <div>
-              <h3 className="text-sm font-semibold text-zinc-100">
-                Motor de Áudio Polifônico (CPAL + Symphonia)
-              </h3>
-              <p className="text-xs text-zinc-400">
-                Pipeline interno padronizado em 48.000 Hz, 32-bit float, estéreo
-                com limitador suave no barramento master.
-              </p>
-            </div>
+            <span className="text-[10px] font-mono tabular-nums text-ink-muted">
+              48,000 Hz / 32-bit float / Stereo / Soft Limiter
+            </span>
           </div>
 
-          <div className="flex flex-wrap items-center gap-3">
-            <div className="flex items-center gap-2 flex-1 min-w-[260px]">
-              <Speaker className="w-4 h-4 text-zinc-400 shrink-0" />
+          <div className="p-4 flex flex-wrap items-center gap-2.5">
+            <div className="flex items-center gap-2 flex-1 min-w-[260px] px-2.5 h-9 bg-well border border-chassis-700 rounded-[3px]">
+              <Speaker className="w-3.5 h-3.5 text-ink-muted shrink-0" />
               <select
                 value={activeDeviceName ?? ""}
                 onChange={(e) => void setOutputDevice(e.target.value)}
-                className="flex-1 bg-studio-950 border border-white/10 rounded-lg px-3 py-2 text-xs text-zinc-100 focus:outline-none focus:border-indigo-500"
+                aria-label="Dispositivo de saída"
+                className="flex-1 bg-transparent text-[12px] text-ink-primary focus:outline-none cursor-pointer"
               >
                 {devices.map((dev) => (
-                  <option key={dev.name} value={dev.name}>
-                    {dev.isDefault ? `★ ${dev.name} (Padrão)` : dev.name}
+                  <option
+                    key={dev.name}
+                    value={dev.name}
+                    className="bg-chassis-900"
+                  >
+                    {dev.isDefault ? `${dev.name} (Padrão)` : dev.name}
                   </option>
                 ))}
               </select>
@@ -289,7 +304,7 @@ export const SettingsTab: React.FC = () => {
             <button
               type="button"
               onClick={() => void refreshDevices()}
-              className="flex items-center gap-1.5 px-3 py-2 rounded-lg bg-studio-850 hover:bg-studio-800 border border-white/10 text-xs text-zinc-300"
+              className="flex items-center gap-1.5 px-3 h-9 rounded-[3px] bg-chassis-800 hover:bg-chassis-700 border border-chassis-600 text-[12px] text-ink-primary"
             >
               <RefreshCw className="w-3.5 h-3.5" />
               <span>Atualizar dispositivos</span>
@@ -297,18 +312,14 @@ export const SettingsTab: React.FC = () => {
           </div>
         </section>
 
-        {/* CARD 4: About */}
-        <section className="rounded-2xl bg-studio-900/50 border border-white/5 px-5 py-4 flex flex-wrap items-center justify-between gap-3 text-xs text-zinc-400">
+        {/* Footer System Spec */}
+        <div className="px-3.5 py-2.5 rounded-[4px] bg-chassis-950 border border-chassis-700/70 flex flex-wrap items-center justify-between gap-3 text-[11px] font-mono text-ink-muted">
           <div className="flex items-center gap-2">
-            <ShieldCheck className="w-4 h-4 text-indigo-400" />
-            <span>
-              <strong className="text-zinc-200">OpenSound v0.1.0</strong>{" "}
-              (Fase 1) • Identificador{" "}
-              <code className="text-zinc-300">dev.opensound.app</code>
-            </span>
+            <ShieldCheck className="w-3.5 h-3.5 text-signal-amber" />
+            <span>OpenSound v0.1.0 (Fase 1) | dev.opensound.app</span>
           </div>
-          <span>Software livre sob licença MIT</span>
-        </section>
+          <span>Licença MIT</span>
+        </div>
       </div>
     </div>
   );

@@ -11,6 +11,7 @@ use symphonia::core::meta::MetadataOptions;
 use symphonia::core::probe::Hint;
 
 use crate::audio::{TARGET_CHANNELS, TARGET_SAMPLE_RATE};
+use crate::error::{AppError, AppResult};
 
 /// Decoded audio standardized to 48,000 Hz, 32-bit float, stereo interleaved (L, R).
 #[derive(Debug, Clone)]
@@ -32,9 +33,13 @@ impl DecodedAudio {
 
 /// Decodes a local audio file (`.mp3`, `.wav`, `.ogg`, `.flac`, etc.) into
 /// standardized 48,000 Hz stereo f32 PCM samples.
-pub fn decode_file(path: &Path) -> Result<DecodedAudio, String> {
-    let file = File::open(path)
-        .map_err(|e| format!("Falha ao abrir arquivo de áudio '{}': {}", path.display(), e))?;
+pub fn decode_file(path: &Path) -> AppResult<DecodedAudio> {
+    let file = File::open(path).map_err(|e| {
+        AppError::io(
+            format!("Falha ao abrir arquivo de áudio '{}'", path.display()),
+            e,
+        )
+    })?;
 
     let mut hint = Hint::new();
     if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
@@ -45,7 +50,7 @@ pub fn decode_file(path: &Path) -> Result<DecodedAudio, String> {
 }
 
 /// Decodes audio bytes directly from RAM (used for remote MyInstants preview streaming).
-pub fn decode_bytes(bytes: Vec<u8>, extension_hint: Option<&str>) -> Result<DecodedAudio, String> {
+pub fn decode_bytes(bytes: Vec<u8>, extension_hint: Option<&str>) -> AppResult<DecodedAudio> {
     let mut hint = Hint::new();
     if let Some(ext) = extension_hint {
         hint.with_extension(ext);
@@ -73,26 +78,24 @@ pub fn probe_duration_ms(path: &Path) -> Option<u64> {
         .ok()?;
 
     let format = probed.format;
-    let track = format
-        .default_track()
-        .or_else(|| {
-            format
-                .tracks()
-                .iter()
-                .find(|t| t.codec_params.codec != CODEC_TYPE_NULL)
-        })?;
+    let track = format.default_track().or_else(|| {
+        format
+            .tracks()
+            .iter()
+            .find(|t| t.codec_params.codec != CODEC_TYPE_NULL)
+    })?;
 
     let params = &track.codec_params;
     if let (Some(n_frames), Some(sample_rate)) = (params.n_frames, params.sample_rate) {
         if sample_rate > 0 {
-            return Some((n_frames * 1000) / sample_rate as u64);
+            return Some((n_frames * 1000) / u64::from(sample_rate));
         }
     }
 
     None
 }
 
-fn decode_media_source(source: Box<dyn MediaSource>, hint: Hint) -> Result<DecodedAudio, String> {
+fn decode_media_source(source: Box<dyn MediaSource>, hint: Hint) -> AppResult<DecodedAudio> {
     let mss = MediaSourceStream::new(source, Default::default());
     let probed = symphonia::default::get_probe()
         .format(
@@ -101,7 +104,9 @@ fn decode_media_source(source: Box<dyn MediaSource>, hint: Hint) -> Result<Decod
             &FormatOptions::default(),
             &MetadataOptions::default(),
         )
-        .map_err(|e| format!("Formato de áudio não suportado ou corrompido: {}", e))?;
+        .map_err(|e| {
+            AppError::Audio(format!("Formato de áudio não suportado ou corrompido: {e}"))
+        })?;
 
     let mut format = probed.format;
     let track = format
@@ -112,12 +117,14 @@ fn decode_media_source(source: Box<dyn MediaSource>, hint: Hint) -> Result<Decod
                 .iter()
                 .find(|t| t.codec_params.codec != CODEC_TYPE_NULL)
         })
-        .ok_or_else(|| "Nenhuma faixa de áudio válida encontrada no arquivo".to_string())?;
+        .ok_or_else(|| {
+            AppError::Audio("Nenhuma faixa de áudio válida encontrada no arquivo.".to_string())
+        })?;
 
     let track_id = track.id;
     let mut decoder = symphonia::default::get_codecs()
         .make(&track.codec_params, &DecoderOptions::default())
-        .map_err(|e| format!("Falha ao inicializar decodificador Symphonia: {}", e))?;
+        .map_err(|e| AppError::Audio(format!("Falha ao inicializar decodificador: {e}")))?;
 
     let mut source_rate: Option<u32> = track.codec_params.sample_rate;
     let mut stereo_samples: Vec<f32> = Vec::new();
@@ -139,7 +146,9 @@ fn decode_media_source(source: Box<dyn MediaSource>, hint: Hint) -> Result<Decod
                 if !stereo_samples.is_empty() {
                     break;
                 }
-                return Err(format!("Erro ao ler pacote de áudio: {}", err));
+                return Err(AppError::Audio(format!(
+                    "Erro ao ler pacote de áudio: {err}"
+                )));
             }
         };
 
@@ -202,13 +211,17 @@ fn decode_media_source(source: Box<dyn MediaSource>, hint: Hint) -> Result<Decod
                 if !stereo_samples.is_empty() {
                     break;
                 }
-                return Err(format!("Erro durante decodificação de áudio: {}", err));
+                return Err(AppError::Audio(format!(
+                    "Erro durante decodificação de áudio: {err}"
+                )));
             }
         }
     }
 
     if stereo_samples.is_empty() {
-        return Err("O arquivo de áudio não contém amostras decodificáveis".to_string());
+        return Err(AppError::Audio(
+            "O arquivo de áudio não contém amostras decodificáveis.".to_string(),
+        ));
     }
 
     let src_rate = source_rate.unwrap_or(TARGET_SAMPLE_RATE);
@@ -219,7 +232,7 @@ fn decode_media_source(source: Box<dyn MediaSource>, hint: Hint) -> Result<Decod
     };
 
     let frames = final_samples.len() / TARGET_CHANNELS;
-    let duration_ms = (frames as u64 * 1000) / TARGET_SAMPLE_RATE as u64;
+    let duration_ms = (frames as u64 * 1000) / u64::from(TARGET_SAMPLE_RATE);
 
     Ok(DecodedAudio {
         samples: final_samples,
@@ -236,7 +249,7 @@ fn resample_stereo_linear(input: &[f32], src_rate: u32, dst_rate: u32) -> Vec<f3
         return input.to_vec();
     }
 
-    let ratio = src_rate as f64 / dst_rate as f64;
+    let ratio = f64::from(src_rate) / f64::from(dst_rate);
     let dst_frames = ((src_frames as f64) / ratio).ceil() as usize;
     let mut output = Vec::with_capacity(dst_frames * TARGET_CHANNELS);
 

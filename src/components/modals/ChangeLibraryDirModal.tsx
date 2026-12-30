@@ -1,5 +1,5 @@
 import React from "react";
-import { ArrowRight, FolderInput, FolderPlus, Loader2, X } from "lucide-react";
+import { ArrowDown, FolderInput, FolderPlus, Loader2, X } from "lucide-react";
 import { useAppStore } from "../../store/useAppStore";
 
 export const ChangeLibraryDirModal: React.FC = () => {
@@ -12,19 +12,24 @@ export const ChangeLibraryDirModal: React.FC = () => {
   if (!pendingDir) return null;
 
   return (
-    <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4">
-      <div className="w-full max-w-lg rounded-2xl bg-studio-900 border border-white/10 shadow-2xl overflow-hidden">
-        <div className="px-5 py-4 border-b border-white/10 flex items-center justify-between">
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-label="Alterar pasta da biblioteca"
+      className="fixed inset-0 z-50 bg-black/80 flex items-center justify-center p-4"
+    >
+      <div className="w-full max-w-lg rounded-[4px] bg-chassis-900 border border-chassis-600 shadow-2xl overflow-hidden">
+        <div className="px-4 py-3 border-b border-chassis-700 bg-chassis-950 flex items-center justify-between">
           <div className="flex items-center gap-2.5">
-            <div className="w-8 h-8 rounded-lg bg-indigo-500/15 border border-indigo-500/30 flex items-center justify-center text-indigo-400">
+            <div className="w-8 h-8 rounded-[3px] bg-chassis-800 border border-chassis-600 flex items-center justify-center text-signal-amber">
               <FolderInput className="w-4 h-4" />
             </div>
             <div>
-              <h2 className="text-sm font-semibold text-zinc-100">
-                Alterar pasta da biblioteca
+              <h2 className="text-[13px] font-semibold text-ink-primary">
+                Alterar Pasta da Biblioteca
               </h2>
-              <p className="text-[11px] text-zinc-400">
-                Como deseja lidar com os arquivos já existentes?
+              <p className="text-[11px] text-ink-muted">
+                Escolha o comportamento para os arquivos de áudio atuais.
               </p>
             </div>
           </div>
@@ -32,57 +37,53 @@ export const ChangeLibraryDirModal: React.FC = () => {
             type="button"
             disabled={changing}
             onClick={cancel}
-            className="p-1.5 rounded-lg text-zinc-400 hover:text-zinc-100 hover:bg-white/5 disabled:opacity-40"
+            aria-label="Fechar"
+            className="p-1.5 rounded-[3px] text-ink-muted hover:text-ink-primary hover:bg-chassis-800 disabled:opacity-40"
           >
             <X className="w-4 h-4" />
           </button>
         </div>
 
-        <div className="p-5 space-y-4">
-          <div className="rounded-xl bg-studio-950 border border-white/10 p-3.5 space-y-2 text-xs">
+        <div className="p-4 space-y-4">
+          <div className="rounded-[3px] bg-well border border-chassis-700 p-3 space-y-2 text-[11px]">
             <div>
-              <span className="text-[10px] uppercase tracking-wider text-zinc-500">
-                Pasta atual
+              <span className="text-[9px] font-mono uppercase tracking-[0.08em] text-ink-muted">
+                Diretório Atual
               </span>
-              <p className="font-mono text-zinc-300 break-all mt-0.5">
+              <p className="font-mono text-ink-secondary break-all mt-0.5">
                 {currentDir}
               </p>
             </div>
-            <div className="flex justify-center text-zinc-600">
-              <ArrowRight className="w-3.5 h-3.5 rotate-90" />
+            <div className="flex justify-center text-ink-muted">
+              <ArrowDown className="w-3.5 h-3.5" />
             </div>
             <div>
-              <span className="text-[10px] uppercase tracking-wider text-indigo-400">
-                Nova pasta selecionada
+              <span className="text-[9px] font-mono uppercase tracking-[0.08em] text-signal-amber">
+                Novo Diretório
               </span>
-              <p className="font-mono text-indigo-200 break-all mt-0.5">
+              <p className="font-mono text-ink-primary break-all mt-0.5">
                 {pendingDir}
               </p>
             </div>
           </div>
 
-          <p className="text-xs text-zinc-400 leading-relaxed">
+          <p className="text-[12px] text-ink-secondary leading-relaxed">
             As subpastas{" "}
-            <code className="px-1.5 py-0.5 rounded bg-white/5 text-zinc-200">
-              /efeitos
-            </code>{" "}
-            e{" "}
-            <code className="px-1.5 py-0.5 rounded bg-white/5 text-zinc-200">
-              /sons
-            </code>{" "}
-            serão garantidas automaticamente no novo diretório, mantendo todos os
-            caminhos relativos em{" "}
-            <code className="text-zinc-300">library.json</code>.
+            <code className="font-mono text-ink-primary">/efeitos</code> e{" "}
+            <code className="font-mono text-ink-primary">/sons</code> serão
+            criadas automaticamente no destino, preservando os caminhos
+            relativos de{" "}
+            <code className="font-mono text-ink-primary">library.json</code>.
           </p>
 
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
             <button
               type="button"
               disabled={changing}
               onClick={() => void confirm(true)}
-              className="flex flex-col items-start gap-1.5 p-3.5 rounded-xl bg-indigo-500/15 hover:bg-indigo-500/25 border border-indigo-400/40 text-left transition-colors disabled:opacity-50"
+              className="flex flex-col items-start gap-1.5 p-3 rounded-[3px] bg-chassis-800 hover:bg-chassis-700 border border-signal-amber/60 text-left disabled:opacity-50"
             >
-              <div className="flex items-center gap-2 text-indigo-300 font-semibold text-xs">
+              <div className="flex items-center gap-2 text-signal-amber font-semibold text-[12px]">
                 {changing ? (
                   <Loader2 className="w-4 h-4 animate-spin" />
                 ) : (
@@ -90,9 +91,9 @@ export const ChangeLibraryDirModal: React.FC = () => {
                 )}
                 <span>Mover arquivos existentes</span>
               </div>
-              <span className="text-[11px] text-zinc-400 leading-snug">
-                Transfere todos os áudios de /efeitos e /sons para a nova pasta
-                e preserva atalhos e cores.
+              <span className="text-[11px] text-ink-secondary leading-snug">
+                Transfere todos os áudios de /efeitos e /sons para o novo local
+                mantendo atalhos, ganhos e cores.
               </span>
             </button>
 
@@ -100,15 +101,15 @@ export const ChangeLibraryDirModal: React.FC = () => {
               type="button"
               disabled={changing}
               onClick={() => void confirm(false)}
-              className="flex flex-col items-start gap-1.5 p-3.5 rounded-xl bg-studio-850 hover:bg-studio-800 border border-white/10 text-left transition-colors disabled:opacity-50"
+              className="flex flex-col items-start gap-1.5 p-3 rounded-[3px] bg-chassis-950 hover:bg-chassis-800 border border-chassis-700 text-left disabled:opacity-50"
             >
-              <div className="flex items-center gap-2 text-zinc-200 font-semibold text-xs">
-                <FolderPlus className="w-4 h-4 text-zinc-400" />
+              <div className="flex items-center gap-2 text-ink-primary font-semibold text-[12px]">
+                <FolderPlus className="w-4 h-4 text-ink-secondary" />
                 <span>Apenas novos downloads</span>
               </div>
-              <span className="text-[11px] text-zinc-400 leading-snug">
-                Mantém os arquivos antigos intocados e usa o novo local para a
-                biblioteca daqui em diante.
+              <span className="text-[11px] text-ink-secondary leading-snug">
+                Mantém a pasta anterior intacta e passa a monitorar apenas o
+                novo diretório.
               </span>
             </button>
           </div>

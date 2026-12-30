@@ -32,7 +32,6 @@ interface AppStoreState {
   setDownloadModalOpen: (open: boolean) => void;
   setItemsFromEvent: (items: SoundItem[]) => void;
   setVoiceStateFromEvent: (voiceState: VoiceStateEvent) => void;
-  setBinaryProgressFromEvent: (progress: BinaryProgressEvent | null) => void;
   pushToast: (kind: ToastMessage["kind"], text: string) => void;
   dismissToast: (id: string) => void;
 
@@ -45,6 +44,7 @@ interface AppStoreState {
   toggleSongPreview: (id: string) => Promise<void>;
   seekPreview: (positionMs: number) => Promise<void>;
   stopAll: () => Promise<void>;
+  setItemLiveGain: (id: string, gainDb: number) => void;
   updateSound: (payload: UpdateSoundPayload) => Promise<SoundItem | null>;
   setSoundHotkey: (id: string, hotkey: string | null) => Promise<SoundItem | null>;
   deleteSound: (id: string) => Promise<void>;
@@ -92,7 +92,6 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   },
   setItemsFromEvent: (items) => set({ items }),
   setVoiceStateFromEvent: (voiceState) => set({ voiceState }),
-  setBinaryProgressFromEvent: (binaryProgress) => set({ binaryProgress }),
 
   pushToast: (kind, text) => {
     const id = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
@@ -170,7 +169,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
           ? { ...state.config, outputDevice: resolved }
           : state.config,
       }));
-      get().pushToast("success", `Saída alterada para: ${resolved}`);
+      get().pushToast("success", `Saída alterada para ${resolved}`);
     } catch (err) {
       get().pushToast("error", `Erro ao trocar dispositivo: ${String(err)}`);
     }
@@ -229,6 +228,16 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     } catch (err) {
       get().pushToast("error", `Erro ao parar sons: ${String(err)}`);
     }
+  },
+
+  setItemLiveGain: (id, gainDb) => {
+    const clamped = Math.max(-24, Math.min(12, gainDb));
+    set((state) => ({
+      items: state.items.map((item) =>
+        item.id === id ? { ...item, gainDb: clamped } : item
+      ),
+    }));
+    void tauriApi.setItemLiveGain(id, clamped);
   },
 
   updateSound: async (payload) => {
@@ -339,7 +348,9 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       },
     });
     try {
-      const status = await tauriApi.installBinaries();
+      const status = await tauriApi.installBinaries((progress) => {
+        set({ binaryProgress: progress });
+      });
       set({
         binaryStatus: status,
         installingBinaries: false,
@@ -347,7 +358,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       });
       get().pushToast(
         "success",
-        "yt-dlp e FFmpeg instalados com sucesso em %APPDATA%\\OpenSound\\bin!"
+        "yt-dlp.exe e ffmpeg.exe instalados em %APPDATA%\\OpenSound\\bin."
       );
     } catch (err) {
       set({ installingBinaries: false, binaryProgress: null });

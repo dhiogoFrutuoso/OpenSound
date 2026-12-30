@@ -5,13 +5,26 @@ export default {
   theme: {
     extend: {
       colors: {
-        studio: {
-          950: "#090a0e",
-          900: "#0f1117",
-          850: "#141720",
-          800: "#1a1e29",
-          700: "#242a38",
-          600: "#323a4d",
+        chassis: {
+          950: "#0B0C0E",
+          900: "#131519",
+          850: "#171A20",
+          800: "#1A1D23",
+          700: "#242832",
+          600: "#323846",
+        },
+        well: "#07080A",
+        ink: {
+          primary: "#E8ECF1",
+          secondary: "#9BA3B4",
+          muted: "#626B7D",
+        },
+        signal: {
+          amber: "#F59E0B",
+          blue: "#38BDF8",
+          green: "#22C55E",
+          yellow: "#EAB308",
+          red: "#DC2626",
         },
       },
       fontFamily: {
@@ -23,9 +36,6 @@ export default {
           "sans-serif",
         ],
         mono: ["JetBrains Mono", "Cascadia Code", "Consolas", "monospace"],
-      },
-      boxShadow: {
-        "pad-active": "0 0 24px -4px var(--pad-glow, rgba(99, 102, 241, 0.55))",
       },
     },
   },

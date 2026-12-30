@@ -8,7 +8,8 @@ edition = "2021"
 
 [lib]
 name = "opensound_lib"
-crate-type = ["staticlib", "cdylib", "rlib"]
+# Desktop Windows target uses `rlib`; `cdylib`/`staticlib` exceed the 65,535 PE DLL export ordinal limit on Windows GNU debug builds.
+crate-type = ["rlib"]
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
@@ -18,9 +19,13 @@ tauri = { version = "2", features = [] }
 tauri-plugin-dialog = "2"
 tauri-plugin-global-shortcut = "2"
 
-# Audio engine (48kHz f32 stereo polyphonic playback & decoding)
+# Audio engine (48kHz f32 stereo lock-free polyphonic playback & decoding)
 cpal = "0.15"
+ringbuf = "0.4"
 symphonia = { version = "0.5", features = ["mp3", "wav", "ogg", "flac", "pcm", "vorbis", "aac", "isomp4"] }
+
+# Typed errors
+thiserror = "2"
 
 # File watcher for live library sync
 notify = "6"

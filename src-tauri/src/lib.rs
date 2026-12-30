@@ -1,6 +1,7 @@
 pub mod audio;
 pub mod commands;
 pub mod downloader;
+pub mod error;
 pub mod hotkeys;
 pub mod models;
 pub mod storage;
@@ -29,7 +30,7 @@ pub struct AppState {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    tauri::Builder::default()
+    let build_result = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(
             tauri_plugin_global_shortcut::Builder::new()
@@ -44,26 +45,25 @@ pub fn run() {
             let handle = app.handle().clone();
 
             // 1. Load or initialize %APPDATA%\OpenSound\config.json & ensure /efeitos + /sons
-            let config = storage::load_or_init_config()
-                .expect("Falha ao inicializar configuração do OpenSound");
+            let config = storage::load_or_init_config()?;
             let library_dir = PathBuf::from(&config.library_dir);
 
             // 2. Reconcile %APPDATA%\OpenSound\library.json against disk
             let library = storage::reconcile_library(&library_dir).unwrap_or_default();
 
-            // 3. Boot low-latency 48kHz stereo f32 polyphonic audio engine
+            // 3. Boot lock-free 48kHz stereo f32 polyphonic audio engine
             let audio = AudioEngine::new(
                 config.master_volume,
                 config.output_device.clone(),
                 handle.clone(),
-            );
+            )?;
 
             // 4. Register saved Windows global shortcuts
             let hotkeys = HotkeyManager::new();
             hotkeys.sync_from_library(&handle, &library.items);
 
             // 5. Start live filesystem watcher on /efeitos and /sons
-            let watcher = LibraryWatcher::start(library_dir.clone(), handle.clone());
+            let watcher = LibraryWatcher::start(library_dir.clone(), handle.clone())?;
 
             // Capture SFX list for immediate background RAM preloading
             let sfx_to_preload: Vec<(String, PathBuf)> = library
@@ -88,15 +88,14 @@ pub fn run() {
 
             // 6. Preload all /efeitos into RAM asynchronously so startup UI is instantaneous
             let preload_handle = handle.clone();
-            thread::Builder::new()
+            let _ = thread::Builder::new()
                 .name("opensound-sfx-preloader".to_string())
                 .spawn(move || {
                     let state = preload_handle.state::<AppState>();
                     for (id, path) in sfx_to_preload {
                         let _ = state.audio.preload_effect(&id, &path);
                     }
-                })
-                .ok();
+                });
 
             Ok(())
         })
@@ -112,6 +111,7 @@ pub fn run() {
             commands::set_master_volume,
             commands::play_effect,
             commands::play_preview,
+            commands::set_item_live_gain,
             commands::pause_preview,
             commands::resume_preview,
             commands::seek_preview,
@@ -130,6 +130,9 @@ pub fn run() {
             commands::download_myinstants_sound,
             commands::import_local_files,
         ])
-        .run(tauri::generate_context!())
-        .expect("Erro ao executar OpenSound");
+        .run(tauri::generate_context!());
+
+    if let Err(err) = build_result {
+        eprintln!("[OpenSound] Erro fatal ao executar aplicação Tauri: {err}");
+    }
 }
