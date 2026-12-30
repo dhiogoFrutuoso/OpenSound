@@ -6,15 +6,21 @@ use std::sync::Arc;
 use tauri::ipc::Channel;
 use tauri::{AppHandle, Emitter, State};
 
-use crate::audio::{decode_file, VB_CABLE_OFFICIAL_URL};
+use crate::audio::apo_installer::{self, APO_DIRECT_DEVICE_SENTINEL};
+use crate::audio::dj::DjRtCommand;
+use crate::audio::dj_dsp::analyze_track_peaks_and_bpm;
+use crate::audio::{decode_file, TARGET_SAMPLE_RATE, VB_CABLE_OFFICIAL_URL};
 use crate::downloader;
 use crate::error::{AppError, AppResult};
 use crate::models::{
-    AppConfig, AudioAppSession, AudioCategory, AudioDeviceInfo, BinaryProgressEvent, BinaryStatus,
-    ChangeLibraryDirResult, DownloadProgressEvent, MixerBusId, MixerConfig, MixerDevicesSnapshot,
-    MixerMeterFrame, MyInstantsResult, PreviewState, SoundItem, StripConfig, StripKind,
-    UpdateMasterParamsPayload, UpdateSoundPayload, UpdateStripParamsPayload, VoiceStateEvent,
-    YouTubeDownloadRequest, YouTubeSearchResult, DEFAULT_APP_STRIPS, MAX_APP_STRIPS,
+    ApoInjectionMode, ApoStatusSnapshot, AppConfig, AudioAppSession, AudioCategory,
+    AudioDeviceInfo, BinaryProgressEvent, BinaryStatus, ChangeLibraryDirResult, CrossfaderCurve,
+    DeckId, DjConfig, DjDeckLoadedPayload, DjFxTarget, DjFxType, DjTelemetryFrame,
+    DownloadProgressEvent, HotCue, MidiDeviceInfo, MidiMapping, MixerBusId, MixerConfig,
+    MixerDevicesSnapshot, MixerMeterFrame, MyInstantsResult, PreviewState, SoundItem, StripConfig,
+    StripKind, UpdateMasterParamsPayload, UpdateSoundPayload, UpdateStripParamsPayload,
+    VoiceStateEvent, YouTubeDownloadRequest, YouTubeSearchResult, DEFAULT_APP_STRIPS,
+    MAX_APP_STRIPS,
 };
 use crate::storage;
 use crate::watcher;
@@ -624,6 +630,7 @@ pub fn set_strip_hardware_device(
 
     strip.device_id = clean_id;
     strip.device_name = clean_name;
+    state.audio.sync_apo_routing(&cfg.mixer, &cfg.apo);
     storage::save_config(&cfg)?;
     Ok(cfg.mixer.clone())
 }
@@ -814,18 +821,25 @@ pub fn set_master_bus_device(
 
     match attached {
         Some((resolved_id, resolved_name)) => {
-            master.device_id = Some(resolved_id);
+            master.device_id = Some(resolved_id.clone());
             master.device_name = Some(resolved_name.clone());
             if bus_id == MixerBusId::A1 {
                 cfg.output_device = Some(resolved_name);
+            }
+            if bus_id == MixerBusId::B1 {
+                cfg.apo.enabled = resolved_id == APO_DIRECT_DEVICE_SENTINEL;
             }
         }
         None => {
             master.device_id = None;
             master.device_name = None;
+            if bus_id == MixerBusId::B1 {
+                cfg.apo.enabled = false;
+            }
         }
     }
 
+    state.audio.sync_apo_routing(&cfg.mixer, &cfg.apo);
     storage::save_config(&cfg)?;
     Ok(cfg.mixer.clone())
 }
@@ -897,4 +911,683 @@ pub fn open_vb_cable_page() -> AppResult<()> {
             })?;
     }
     Ok(())
+}
+
+// -----------------------------------------------------------------------------
+// Phase 3 (Block B): Native Windows APO Direct Microphone Injection Commands
+// -----------------------------------------------------------------------------
+
+#[tauri::command]
+pub fn get_apo_status(state: State<'_, AppState>) -> AppResult<ApoStatusSnapshot> {
+    let apo_cfg = state
+        .config
+        .read()
+        .map_err(|_| AppError::LockPoisoned("config"))?
+        .apo
+        .clone();
+    let telemetry = state.audio.apo_telemetry();
+    apo_installer::inspect_apo_status(&apo_cfg, telemetry)
+}
+
+#[tauri::command]
+pub async fn install_apo_microphone(
+    state: State<'_, AppState>,
+    endpoint_id: String,
+    friendly_name: String,
+    mode: ApoInjectionMode,
+) -> AppResult<ApoStatusSnapshot> {
+    let ep_id = endpoint_id.trim().to_string();
+    let ep_name = friendly_name.trim().to_string();
+    if ep_id.is_empty() {
+        return Err(AppError::Validation(
+            "Selecione um microfone físico antes de ativar a Injeção Direta APO.".to_string(),
+        ));
+    }
+
+    let ep_id_bg = ep_id.clone();
+    let ep_name_bg = ep_name.clone();
+    tokio::task::spawn_blocking(move || {
+        apo_installer::install_apo_on_microphone(&ep_id_bg, &ep_name_bg)
+    })
+    .await
+    .map_err(|e| AppError::Audio(format!("Falha ao executar instalador elevado APO: {e}")))??;
+
+    // Bind Bus B1 to Direct Mic Injection (`apo-direct`) and update config + echo prevention
+    let _ = state
+        .audio
+        .set_master_bus_device(MixerBusId::B1, Some(APO_DIRECT_DEVICE_SENTINEL.to_string()))?;
+
+    let apo_cfg = {
+        let mut cfg = state
+            .config
+            .write()
+            .map_err(|_| AppError::LockPoisoned("config"))?;
+        cfg.apo.enabled = true;
+        cfg.apo.mode = mode;
+        cfg.apo.target_endpoint_id = Some(ep_id.clone());
+        cfg.apo.target_endpoint_name = Some(ep_name.clone());
+
+        if let Some(b1) = cfg
+            .mixer
+            .masters
+            .iter_mut()
+            .find(|m| m.id == MixerBusId::B1)
+        {
+            b1.device_id = Some(APO_DIRECT_DEVICE_SENTINEL.to_string());
+            b1.device_name = Some(format!("APO Direto · {ep_name}"));
+        }
+
+        state.audio.sync_apo_routing(&cfg.mixer, &cfg.apo);
+        storage::save_config(&cfg)?;
+        cfg.apo.clone()
+    };
+
+    let telemetry = state.audio.apo_telemetry();
+    apo_installer::inspect_apo_status(&apo_cfg, telemetry)
+}
+
+#[tauri::command]
+pub async fn uninstall_apo_microphone(
+    state: State<'_, AppState>,
+    endpoint_id: String,
+) -> AppResult<ApoStatusSnapshot> {
+    let ep_id = endpoint_id.trim().to_string();
+    if ep_id.is_empty() {
+        return Err(AppError::Validation(
+            "ID do microfone inválido para restauração APO.".to_string(),
+        ));
+    }
+
+    // Immediately switch shared memory to PassThrough before restarting Audiosrv
+    state.audio.set_apo_mode(ApoInjectionMode::PassThrough);
+
+    let ep_id_bg = ep_id.clone();
+    tokio::task::spawn_blocking(move || apo_installer::uninstall_apo_from_microphone(&ep_id_bg))
+        .await
+        .map_err(|e| AppError::Audio(format!("Falha ao restaurar microfone original: {e}")))??;
+
+    let _ = state.audio.set_master_bus_device(MixerBusId::B1, None)?;
+
+    let apo_cfg = {
+        let mut cfg = state
+            .config
+            .write()
+            .map_err(|_| AppError::LockPoisoned("config"))?;
+        cfg.apo.enabled = false;
+        if cfg
+            .apo
+            .target_endpoint_id
+            .as_deref()
+            .is_some_and(|id| id.eq_ignore_ascii_case(&ep_id))
+        {
+            cfg.apo.target_endpoint_id = None;
+            cfg.apo.target_endpoint_name = None;
+        }
+        if let Some(b1) = cfg
+            .mixer
+            .masters
+            .iter_mut()
+            .find(|m| m.id == MixerBusId::B1)
+        {
+            if b1.device_id.as_deref() == Some(APO_DIRECT_DEVICE_SENTINEL) {
+                b1.device_id = None;
+                b1.device_name = None;
+            }
+        }
+        state.audio.sync_apo_routing(&cfg.mixer, &cfg.apo);
+        storage::save_config(&cfg)?;
+        cfg.apo.clone()
+    };
+
+    let telemetry = state.audio.apo_telemetry();
+    apo_installer::inspect_apo_status(&apo_cfg, telemetry)
+}
+
+#[tauri::command]
+pub fn set_apo_mode(
+    state: State<'_, AppState>,
+    mode: ApoInjectionMode,
+    enabled: bool,
+) -> AppResult<ApoStatusSnapshot> {
+    let apo_cfg = {
+        let mut cfg = state
+            .config
+            .write()
+            .map_err(|_| AppError::LockPoisoned("config"))?;
+        cfg.apo.mode = mode;
+        cfg.apo.enabled = enabled;
+        state.audio.sync_apo_routing(&cfg.mixer, &cfg.apo);
+        storage::save_config(&cfg)?;
+        cfg.apo.clone()
+    };
+    let telemetry = state.audio.apo_telemetry();
+    apo_installer::inspect_apo_status(&apo_cfg, telemetry)
+}
+
+// -----------------------------------------------------------------------------
+// Phase 3 (Block A): Live Battle DJ Dual-Deck, FX Rack, CUE & MIDI Commands
+// -----------------------------------------------------------------------------
+
+#[tauri::command]
+pub fn get_dj_config(state: State<'_, AppState>) -> AppResult<DjConfig> {
+    state
+        .config
+        .read()
+        .map(|c| c.dj.clone())
+        .map_err(|_| AppError::LockPoisoned("config"))
+}
+
+#[tauri::command]
+pub fn update_dj_config(state: State<'_, AppState>, config: DjConfig) -> AppResult<DjConfig> {
+    let normalized = config.normalized();
+    state
+        .audio
+        .dj()
+        .set_crossfader_curve(normalized.crossfader_curve);
+    state
+        .audio
+        .dj()
+        .set_cue_mix(normalized.cue_mix, normalized.cue_volume);
+    state
+        .audio
+        .midi()
+        .update_mappings(normalized.midi_mappings.clone());
+
+    let mut cfg = state
+        .config
+        .write()
+        .map_err(|_| AppError::LockPoisoned("config"))?;
+    cfg.dj = normalized.clone();
+    storage::save_config(&cfg)?;
+    Ok(normalized)
+}
+
+#[tauri::command]
+pub async fn dj_load_track(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    deck: DeckId,
+    item_id: String,
+) -> AppResult<DjDeckLoadedPayload> {
+    let (lib_dir, item) = {
+        let lib_dir = PathBuf::from(
+            &state
+                .config
+                .read()
+                .map_err(|_| AppError::LockPoisoned("config"))?
+                .library_dir,
+        );
+        let item = state
+            .library
+            .read()
+            .map_err(|_| AppError::LockPoisoned("library"))?
+            .items
+            .iter()
+            .find(|i| i.id == item_id)
+            .cloned()
+            .ok_or_else(|| AppError::NotFound("Faixa não encontrada na biblioteca.".to_string()))?;
+        (lib_dir, item)
+    };
+
+    let path = storage::resolve_item_path(&lib_dir, &item.relative_path);
+    let saved_bpm = item.bpm;
+    let (decoded, peaks, detected_bpm) = tokio::task::spawn_blocking(move || {
+        let audio = decode_file(&path)?;
+        let (peaks, auto_bpm) = analyze_track_peaks_and_bpm(&audio.samples, TARGET_SAMPLE_RATE);
+        let final_bpm = saved_bpm.filter(|&b| b.is_finite() && b > 40.0).unwrap_or(auto_bpm);
+        Ok::<_, AppError>((Arc::new(audio), peaks, final_bpm))
+    })
+    .await
+    .map_err(|e| AppError::Audio(format!("Falha ao decodificar beat para o Deck: {e}")))??;
+
+    let duration_ms = decoded.duration_ms;
+
+    // Persist auto-detected BPM into library.json (keyed by relative path) if not yet set
+    if item.bpm.is_none() {
+        if let Ok(mut lib) = state.library.write() {
+            if let Some(entry) = lib.items.iter_mut().find(|i| i.id == item.id) {
+                entry.bpm = Some(detected_bpm);
+                if entry.duration_ms.is_none() {
+                    entry.duration_ms = Some(duration_ms);
+                }
+            }
+            let _ = storage::save_library(&lib);
+            let _ = app.emit("library:updated", &lib.items);
+        }
+    }
+
+    state.audio.dj().send(DjRtCommand::LoadTrack {
+        deck,
+        audio: decoded,
+        base_bpm: detected_bpm,
+    })?;
+
+    Ok(DjDeckLoadedPayload {
+        deck,
+        item_id: item.id,
+        name: item.name,
+        relative_path: item.relative_path,
+        duration_ms,
+        bpm: detected_bpm,
+        hot_cues: item.hot_cues,
+        peaks,
+    })
+}
+
+#[tauri::command]
+pub fn dj_unload_track(state: State<'_, AppState>, deck: DeckId) -> AppResult<()> {
+    state.audio.dj().send(DjRtCommand::UnloadTrack { deck })
+}
+
+#[tauri::command]
+pub fn dj_set_playing(state: State<'_, AppState>, deck: DeckId, playing: bool) -> AppResult<()> {
+    state
+        .audio
+        .dj()
+        .send(DjRtCommand::SetPlaying { deck, playing })
+}
+
+#[tauri::command]
+pub fn dj_seek(state: State<'_, AppState>, deck: DeckId, position_ms: u64) -> AppResult<()> {
+    state
+        .audio
+        .dj()
+        .send(DjRtCommand::SeekMs { deck, position_ms })
+}
+
+#[tauri::command]
+pub fn dj_jump_hot_cue(
+    state: State<'_, AppState>,
+    deck: DeckId,
+    position_ms: u64,
+) -> AppResult<()> {
+    state
+        .audio
+        .dj()
+        .send(DjRtCommand::JumpHotCueMs { deck, position_ms })
+}
+
+#[tauri::command]
+pub fn dj_set_hot_cue(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    item_id: String,
+    index: u8,
+    position_ms: u64,
+    label: String,
+    color: String,
+) -> AppResult<Vec<HotCue>> {
+    if index >= 8 {
+        return Err(AppError::Validation(
+            "Índice de Hot Cue deve estar entre 0 e 7.".to_string(),
+        ));
+    }
+    let mut lib = state
+        .library
+        .write()
+        .map_err(|_| AppError::LockPoisoned("library"))?;
+    let item = lib
+        .items
+        .iter_mut()
+        .find(|i| i.id == item_id)
+        .ok_or_else(|| AppError::NotFound("Faixa não encontrada para salvar Hot Cue.".to_string()))?;
+
+    item.hot_cues.retain(|c| c.index != index);
+    item.hot_cues.push(HotCue {
+        index,
+        position_ms,
+        label,
+        color,
+    });
+    item.hot_cues.sort_by_key(|c| c.index);
+    let updated_cues = item.hot_cues.clone();
+    storage::save_library(&lib)?;
+    let _ = app.emit("library:updated", &lib.items);
+    Ok(updated_cues)
+}
+
+#[tauri::command]
+pub fn dj_clear_hot_cue(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    item_id: String,
+    index: u8,
+) -> AppResult<Vec<HotCue>> {
+    let mut lib = state
+        .library
+        .write()
+        .map_err(|_| AppError::LockPoisoned("library"))?;
+    let item = lib
+        .items
+        .iter_mut()
+        .find(|i| i.id == item_id)
+        .ok_or_else(|| AppError::NotFound("Faixa não encontrada para remover Hot Cue.".to_string()))?;
+
+    item.hot_cues.retain(|c| c.index != index);
+    let updated_cues = item.hot_cues.clone();
+    storage::save_library(&lib)?;
+    let _ = app.emit("library:updated", &lib.items);
+    Ok(updated_cues)
+}
+
+#[tauri::command]
+pub fn dj_set_bpm(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    deck: DeckId,
+    item_id: Option<String>,
+    bpm: f32,
+) -> AppResult<f32> {
+    let clamped = (bpm.clamp(55.0, 210.0) * 10.0).round() / 10.0;
+    state
+        .audio
+        .dj()
+        .send(DjRtCommand::SetBaseBpm { deck, bpm: clamped })?;
+
+    if let Some(id) = item_id {
+        if let Ok(mut lib) = state.library.write() {
+            if let Some(item) = lib.items.iter_mut().find(|i| i.id == id) {
+                item.bpm = Some(clamped);
+                let _ = storage::save_library(&lib);
+                let _ = app.emit("library:updated", &lib.items);
+            }
+        }
+    }
+    Ok(clamped)
+}
+
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DjDeckParamsPayload {
+    pub deck: DeckId,
+    pub gain_db: Option<f32>,
+    pub pitch_percent: Option<f32>,
+    pub eq_low_db: Option<f32>,
+    pub eq_mid_db: Option<f32>,
+    pub eq_high_db: Option<f32>,
+    pub kill_low: Option<bool>,
+    pub kill_mid: Option<bool>,
+    pub kill_high: Option<bool>,
+    pub filter: Option<f32>,
+    pub slip_enabled: Option<bool>,
+    pub key_lock: Option<bool>,
+    pub cue_enabled: Option<bool>,
+}
+
+#[tauri::command]
+pub fn dj_set_deck_params(state: State<'_, AppState>, payload: DjDeckParamsPayload) {
+    use std::sync::atomic::Ordering;
+    let d = &state.audio.dj().atomics.decks[payload.deck.index()];
+    if let Some(v) = payload.gain_db {
+        if v.is_finite() {
+            d.gain_db.store(v.clamp(-60.0, 12.0), Ordering::Relaxed);
+        }
+    }
+    if let Some(v) = payload.pitch_percent {
+        if v.is_finite() {
+            d.pitch_percent.store(v.clamp(-50.0, 50.0), Ordering::Relaxed);
+        }
+    }
+    if let Some(v) = payload.eq_low_db {
+        if v.is_finite() {
+            d.eq_low_db.store(v.clamp(-24.0, 12.0), Ordering::Relaxed);
+        }
+    }
+    if let Some(v) = payload.eq_mid_db {
+        if v.is_finite() {
+            d.eq_mid_db.store(v.clamp(-24.0, 12.0), Ordering::Relaxed);
+        }
+    }
+    if let Some(v) = payload.eq_high_db {
+        if v.is_finite() {
+            d.eq_high_db.store(v.clamp(-24.0, 12.0), Ordering::Relaxed);
+        }
+    }
+    if let Some(v) = payload.kill_low {
+        d.kill_low.store(v, Ordering::Relaxed);
+    }
+    if let Some(v) = payload.kill_mid {
+        d.kill_mid.store(v, Ordering::Relaxed);
+    }
+    if let Some(v) = payload.kill_high {
+        d.kill_high.store(v, Ordering::Relaxed);
+    }
+    if let Some(v) = payload.filter {
+        if v.is_finite() {
+            d.filter.store(v.clamp(-1.0, 1.0), Ordering::Relaxed);
+        }
+    }
+    if let Some(v) = payload.slip_enabled {
+        d.slip_enabled.store(v, Ordering::Relaxed);
+    }
+    if let Some(v) = payload.key_lock {
+        d.key_lock.store(v, Ordering::Relaxed);
+    }
+    if let Some(v) = payload.cue_enabled {
+        d.cue_enabled.store(v, Ordering::Relaxed);
+    }
+}
+
+#[tauri::command]
+pub fn dj_jog_touch(state: State<'_, AppState>, deck: DeckId, active: bool) -> AppResult<()> {
+    state.audio.dj().send(DjRtCommand::JogTouch { deck, active })
+}
+
+#[tauri::command]
+pub fn dj_jog_velocity(state: State<'_, AppState>, deck: DeckId, velocity: f32) -> AppResult<()> {
+    state
+        .audio
+        .dj()
+        .send(DjRtCommand::JogVelocity { deck, velocity })
+}
+
+#[tauri::command]
+pub fn dj_jog_nudge(state: State<'_, AppState>, deck: DeckId, delta: f32) -> AppResult<()> {
+    state.audio.dj().send(DjRtCommand::JogNudge { deck, delta })
+}
+
+#[tauri::command]
+pub fn dj_trigger_backspin(state: State<'_, AppState>, deck: DeckId) -> AppResult<()> {
+    state.audio.dj().send(DjRtCommand::TriggerBackspin { deck })
+}
+
+#[tauri::command]
+pub fn dj_set_vinyl_brake(
+    state: State<'_, AppState>,
+    deck: DeckId,
+    active: bool,
+    duration_ms: f32,
+) -> AppResult<()> {
+    state.audio.dj().send(DjRtCommand::SetVinylBrake {
+        deck,
+        active,
+        duration_ms,
+    })
+}
+
+#[tauri::command]
+pub fn dj_set_reverse(state: State<'_, AppState>, deck: DeckId, active: bool) -> AppResult<()> {
+    state
+        .audio
+        .dj()
+        .send(DjRtCommand::SetReverse { deck, active })
+}
+
+#[tauri::command]
+pub fn dj_set_beat_cut(state: State<'_, AppState>, deck: DeckId, active: bool) -> AppResult<()> {
+    state
+        .audio
+        .dj()
+        .send(DjRtCommand::SetBeatCut { deck, active })
+}
+
+#[tauri::command]
+pub fn dj_set_beat_roll(
+    state: State<'_, AppState>,
+    deck: DeckId,
+    active: bool,
+    beats: f32,
+) -> AppResult<()> {
+    state
+        .audio
+        .dj()
+        .send(DjRtCommand::SetBeatRoll { deck, active, beats })
+}
+
+#[tauri::command]
+pub fn dj_set_auto_loop(state: State<'_, AppState>, deck: DeckId, beats: f32) -> AppResult<()> {
+    state
+        .audio
+        .dj()
+        .send(DjRtCommand::SetAutoLoop { deck, beats })
+}
+
+#[tauri::command]
+pub fn dj_scale_loop(state: State<'_, AppState>, deck: DeckId, factor: f32) -> AppResult<()> {
+    state
+        .audio
+        .dj()
+        .send(DjRtCommand::ScaleLoop { deck, factor })
+}
+
+#[tauri::command]
+pub fn dj_clear_loop(state: State<'_, AppState>, deck: DeckId) -> AppResult<()> {
+    state.audio.dj().send(DjRtCommand::ClearLoop { deck })
+}
+
+#[tauri::command]
+pub fn dj_sync_deck(state: State<'_, AppState>, deck: DeckId) -> AppResult<()> {
+    state.audio.dj().send(DjRtCommand::SyncDeck { deck })
+}
+
+#[tauri::command]
+pub fn dj_set_crossfader(
+    state: State<'_, AppState>,
+    value: f32,
+    curve: Option<CrossfaderCurve>,
+) {
+    state.audio.dj().set_crossfader(value);
+    if let Some(c) = curve {
+        state.audio.dj().set_crossfader_curve(c);
+    }
+}
+
+#[tauri::command]
+pub fn dj_set_cue_output(
+    state: State<'_, AppState>,
+    device_id: Option<String>,
+) -> AppResult<DjConfig> {
+    let attached = state.audio.set_dj_cue_device(device_id)?;
+    let mut cfg = state
+        .config
+        .write()
+        .map_err(|_| AppError::LockPoisoned("config"))?;
+    match attached {
+        Some((id, name)) => {
+            cfg.dj.cue_device_id = Some(id);
+            cfg.dj.cue_device_name = Some(name);
+        }
+        None => {
+            cfg.dj.cue_device_id = None;
+            cfg.dj.cue_device_name = None;
+        }
+    }
+    storage::save_config(&cfg)?;
+    Ok(cfg.dj.clone())
+}
+
+#[tauri::command]
+pub fn dj_set_cue_mix(
+    state: State<'_, AppState>,
+    cue_mix: f32,
+    cue_volume: f32,
+    persist: bool,
+) -> AppResult<()> {
+    state.audio.dj().set_cue_mix(cue_mix, cue_volume);
+    if persist {
+        let mut cfg = state
+            .config
+            .write()
+            .map_err(|_| AppError::LockPoisoned("config"))?;
+        cfg.dj.cue_mix = cue_mix.clamp(0.0, 1.0);
+        cfg.dj.cue_volume = cue_volume.clamp(0.0, 1.5);
+        storage::save_config(&cfg)?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub fn dj_set_fx(
+    state: State<'_, AppState>,
+    fx_type: DjFxType,
+    target: DjFxTarget,
+    enabled: bool,
+    dry_wet: f32,
+    beat_division: f32,
+) {
+    state
+        .audio
+        .dj()
+        .set_fx_params(fx_type, target, enabled, dry_wet, beat_division);
+}
+
+#[tauri::command]
+pub fn dj_trigger_echo_out(state: State<'_, AppState>, deck: DeckId) -> AppResult<()> {
+    state.audio.dj().send(DjRtCommand::TriggerEchoOut { deck })
+}
+
+#[tauri::command]
+pub fn subscribe_dj_telemetry(
+    state: State<'_, AppState>,
+    on_frame: Channel<DjTelemetryFrame>,
+) -> AppResult<()> {
+    state.audio.dj().subscribe_telemetry(on_frame)
+}
+
+#[tauri::command]
+pub fn unsubscribe_dj_telemetry(state: State<'_, AppState>) {
+    state.audio.dj().unsubscribe_telemetry();
+}
+
+#[tauri::command]
+pub fn list_midi_devices(state: State<'_, AppState>) -> AppResult<Vec<MidiDeviceInfo>> {
+    state.audio.midi().list_devices()
+}
+
+#[tauri::command]
+pub fn connect_midi_device(
+    state: State<'_, AppState>,
+    device_name: Option<String>,
+) -> AppResult<Option<String>> {
+    let resolved = state
+        .audio
+        .midi()
+        .connect_by_name(device_name.as_deref())?;
+    let mut cfg = state
+        .config
+        .write()
+        .map_err(|_| AppError::LockPoisoned("config"))?;
+    cfg.dj.midi_device_name = resolved.clone();
+    storage::save_config(&cfg)?;
+    Ok(resolved)
+}
+
+#[tauri::command]
+pub fn set_midi_learn(state: State<'_, AppState>, enabled: bool) {
+    state.audio.midi().set_learn_mode(enabled);
+}
+
+#[tauri::command]
+pub fn save_midi_mappings(
+    state: State<'_, AppState>,
+    mappings: Vec<MidiMapping>,
+) -> AppResult<Vec<MidiMapping>> {
+    state.audio.midi().update_mappings(mappings.clone());
+    let mut cfg = state
+        .config
+        .write()
+        .map_err(|_| AppError::LockPoisoned("config"))?;
+    cfg.dj.midi_mappings = mappings.clone();
+    storage::save_config(&cfg)?;
+    Ok(mappings)
 }

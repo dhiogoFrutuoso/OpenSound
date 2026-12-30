@@ -1,6 +1,8 @@
 import { Channel, invoke } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
 import type {
+  ApoInjectionMode,
+  ApoStatusSnapshot,
   AppConfig,
   AudioAppSession,
   AudioCategory,
@@ -8,7 +10,18 @@ import type {
   BinaryProgressEvent,
   BinaryStatus,
   ChangeLibraryDirResult,
+  CrossfaderCurve,
+  DeckId,
+  DjConfig,
+  DjDeckLoadedPayload,
+  DjDeckParamsPayload,
+  DjFxTarget,
+  DjFxType,
+  DjTelemetryFrame,
   DownloadProgressEvent,
+  HotCue,
+  MidiDeviceInfo,
+  MidiMapping,
   MixerBusId,
   MixerConfig,
   MixerDevicesSnapshot,
@@ -146,6 +159,115 @@ export const tauriApi = {
   },
   unsubscribeMixerMeters: () => invoke<void>("unsubscribe_mixer_meters"),
   openVbCablePage: () => invoke<void>("open_vb_cable_page"),
+
+  // Phase 3 Block B: Native Windows APO Direct Mic Injection
+  getApoStatus: () => invoke<ApoStatusSnapshot>("get_apo_status"),
+  installApoMicrophone: (
+    endpointId: string,
+    friendlyName: string,
+    mode: ApoInjectionMode
+  ) =>
+    invoke<ApoStatusSnapshot>("install_apo_microphone", {
+      endpointId,
+      friendlyName,
+      mode,
+    }),
+  uninstallApoMicrophone: (endpointId: string) =>
+    invoke<ApoStatusSnapshot>("uninstall_apo_microphone", { endpointId }),
+  setApoMode: (mode: ApoInjectionMode, enabled: boolean) =>
+    invoke<ApoStatusSnapshot>("set_apo_mode", { mode, enabled }),
+
+  // Phase 3 Block A: Live Battle DJ Dual-Deck, FX Rack, CUE & MIDI
+  getDjConfig: () => invoke<DjConfig>("get_dj_config"),
+  updateDjConfig: (config: DjConfig) =>
+    invoke<DjConfig>("update_dj_config", { config }),
+  djLoadTrack: (deck: DeckId, itemId: string) =>
+    invoke<DjDeckLoadedPayload>("dj_load_track", { deck, itemId }),
+  djUnloadTrack: (deck: DeckId) => invoke<void>("dj_unload_track", { deck }),
+  djSetPlaying: (deck: DeckId, playing: boolean) =>
+    invoke<void>("dj_set_playing", { deck, playing }),
+  djSeek: (deck: DeckId, positionMs: number) =>
+    invoke<void>("dj_seek", { deck, positionMs }),
+  djJumpHotCue: (deck: DeckId, positionMs: number) =>
+    invoke<void>("dj_jump_hot_cue", { deck, positionMs }),
+  djSetHotCue: (
+    itemId: string,
+    index: number,
+    positionMs: number,
+    label: string,
+    color: string
+  ) =>
+    invoke<HotCue[]>("dj_set_hot_cue", {
+      itemId,
+      index,
+      positionMs,
+      label,
+      color,
+    }),
+  djClearHotCue: (itemId: string, index: number) =>
+    invoke<HotCue[]>("dj_clear_hot_cue", { itemId, index }),
+  djSetBpm: (deck: DeckId, itemId: string | null, bpm: number) =>
+    invoke<number>("dj_set_bpm", { deck, itemId, bpm }),
+  djSetDeckParams: (payload: DjDeckParamsPayload) =>
+    invoke<void>("dj_set_deck_params", { payload }),
+  djJogTouch: (deck: DeckId, active: boolean) =>
+    invoke<void>("dj_jog_touch", { deck, active }),
+  djJogVelocity: (deck: DeckId, velocity: number) =>
+    invoke<void>("dj_jog_velocity", { deck, velocity }),
+  djJogNudge: (deck: DeckId, delta: number) =>
+    invoke<void>("dj_jog_nudge", { deck, delta }),
+  djTriggerBackspin: (deck: DeckId) =>
+    invoke<void>("dj_trigger_backspin", { deck }),
+  djSetVinylBrake: (deck: DeckId, active: boolean, durationMs: number) =>
+    invoke<void>("dj_set_vinyl_brake", { deck, active, durationMs }),
+  djSetReverse: (deck: DeckId, active: boolean) =>
+    invoke<void>("dj_set_reverse", { deck, active }),
+  djSetBeatCut: (deck: DeckId, active: boolean) =>
+    invoke<void>("dj_set_beat_cut", { deck, active }),
+  djSetBeatRoll: (deck: DeckId, active: boolean, beats: number) =>
+    invoke<void>("dj_set_beat_roll", { deck, active, beats }),
+  djSetAutoLoop: (deck: DeckId, beats: number) =>
+    invoke<void>("dj_set_auto_loop", { deck, beats }),
+  djScaleLoop: (deck: DeckId, factor: number) =>
+    invoke<void>("dj_scale_loop", { deck, factor }),
+  djClearLoop: (deck: DeckId) => invoke<void>("dj_clear_loop", { deck }),
+  djSyncDeck: (deck: DeckId) => invoke<void>("dj_sync_deck", { deck }),
+  djSetCrossfader: (value: number, curve?: CrossfaderCurve) =>
+    invoke<void>("dj_set_crossfader", { value, curve: curve ?? null }),
+  djSetCueOutput: (deviceId: string | null) =>
+    invoke<DjConfig>("dj_set_cue_output", { deviceId }),
+  djSetCueMix: (cueMix: number, cueVolume: number, persist: boolean) =>
+    invoke<void>("dj_set_cue_mix", { cueMix, cueVolume, persist }),
+  djSetFx: (
+    fxType: DjFxType,
+    target: DjFxTarget,
+    enabled: boolean,
+    dryWet: number,
+    beatDivision: number
+  ) =>
+    invoke<void>("dj_set_fx", {
+      fxType,
+      target,
+      enabled,
+      dryWet,
+      beatDivision,
+    }),
+  djTriggerEchoOut: (deck: DeckId) =>
+    invoke<void>("dj_trigger_echo_out", { deck }),
+  subscribeDjTelemetry: (onFrame: (frame: DjTelemetryFrame) => void) => {
+    const channel = new Channel<DjTelemetryFrame>();
+    channel.onmessage = onFrame;
+    return invoke<void>("subscribe_dj_telemetry", { onFrame: channel });
+  },
+  unsubscribeDjTelemetry: () => invoke<void>("unsubscribe_dj_telemetry"),
+
+  listMidiDevices: () => invoke<MidiDeviceInfo[]>("list_midi_devices"),
+  connectMidiDevice: (deviceName: string | null) =>
+    invoke<string | null>("connect_midi_device", { deviceName }),
+  setMidiLearn: (enabled: boolean) =>
+    invoke<void>("set_midi_learn", { enabled }),
+  saveMidiMappings: (mappings: MidiMapping[]) =>
+    invoke<MidiMapping[]>("save_midi_mappings", { mappings }),
 
   pickFolderDialog: async (defaultPath?: string): Promise<string | null> => {
     const selected = await open({

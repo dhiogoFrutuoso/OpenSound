@@ -9,18 +9,21 @@ use ringbuf::traits::{Consumer, Observer, Producer, Split};
 use ringbuf::{HeapCons, HeapProd, HeapRb};
 use tauri::ipc::Channel;
 
+use crate::audio::apo_bridge::ApoRealtimeSink;
+use crate::audio::apo_installer::APO_DIRECT_DEVICE_SENTINEL;
+use crate::audio::decoder::DecodedAudio;
+use crate::audio::dj::{DjController, DjRealtimeSource};
 use crate::audio::dsp::{
     BlockMeterStats, MasterBusDsp, MasterDspParams, StripDspChain, StripDspParams, TARGET_CHANNELS,
     TARGET_SAMPLE_RATE,
 };
 use crate::audio::engine::VoicepadRealtimeSource;
-use crate::audio::wasapi::{
-    self, WasapiStreamHandle, DEFAULT_DEVICE_SENTINEL,
-};
+use crate::audio::wasapi::{self, WasapiStreamHandle, DEFAULT_DEVICE_SENTINEL};
 use crate::error::{AppError, AppResult};
 use crate::models::{
-    ChannelMeterLevel, MasterBusConfig, MixerBusId, MixerConfig, MixerMeterFrame, StripConfig,
-    StripKind, INTERNAL_STRIP_ID, MASTER_BUS_COUNT, MAX_APP_STRIPS, MAX_HARDWARE_STRIPS,
+    ApoConfig, ApoInjectionMode, ChannelMeterLevel, DjConfig, MasterBusConfig, MixerBusId,
+    MixerConfig, MixerMeterFrame, StripConfig, StripKind, INTERNAL_STRIP_ID, MASTER_BUS_COUNT,
+    MAX_APP_STRIPS, MAX_HARDWARE_STRIPS,
 };
 
 /// Real-time mixer block size: 256 stereo frames at 48,000 Hz (~5.33 ms latency per hop).
@@ -55,10 +58,10 @@ enum MixerRtCommand {
     DetachMasterOutput {
         bus_idx: usize,
     },
-    #[allow(dead_code)]
-    AttachDjInput {
-        cons: HeapCons<f32>,
+    AttachCueOutput {
+        prod: HeapProd<f32>,
     },
+    DetachCueOutput,
 }
 
 /// Old ring buffer endpoints returned from the real-time thread for safe off-thread deallocation.
@@ -293,6 +296,9 @@ impl MasterAtomicState {
 struct SharedMixerAtomics {
     strips: [StripAtomicState; MAX_TOTAL_STRIPS],
     masters: [MasterAtomicState; MASTER_BUS_COUNT],
+    apo_direct_b1: AtomicBool,
+    apo_excluded_hw_slot: AtomicU8, // 255 = none; 0..MAX_HARDWARE_STRIPS = auto-excluded from B1 in MixAdditive
+    cue_mix_into_a1: AtomicBool,    // true when CUE routes to main headphones A1 (isolated from B1/B2)
 }
 
 impl SharedMixerAtomics {
@@ -300,6 +306,9 @@ impl SharedMixerAtomics {
         Self {
             strips: std::array::from_fn(|_| StripAtomicState::new()),
             masters: std::array::from_fn(|_| MasterAtomicState::new()),
+            apo_direct_b1: AtomicBool::new(false),
+            apo_excluded_hw_slot: AtomicU8::new(u8::MAX),
+            cue_mix_into_a1: AtomicBool::new(true),
         }
     }
 }
@@ -310,14 +319,17 @@ struct MixerRealtimeKernel {
     reclaim_prod: HeapProd<ReclaimEndpoint>,
     atomics: Arc<SharedMixerAtomics>,
     voicepad: VoicepadRealtimeSource,
-    dj_input: Option<HeapCons<f32>>,
+    dj: DjRealtimeSource,
+    apo_sink: Option<ApoRealtimeSink>,
     strip_inputs: [Option<HeapCons<f32>>; MAX_TOTAL_STRIPS],
     strip_dsps: [StripDspChain; MAX_TOTAL_STRIPS],
     master_dsps: [MasterBusDsp; MASTER_BUS_COUNT],
     master_outputs: [Option<HeapProd<f32>>; MASTER_BUS_COUNT],
+    cue_output: Option<HeapProd<f32>>,
     // Pre-allocated audio scratch buffers (never reallocated)
     strip_scratch: [f32; MIXER_BLOCK_SAMPLES],
     dj_scratch: [f32; MIXER_BLOCK_SAMPLES],
+    dj_cue_scratch: [f32; MIXER_BLOCK_SAMPLES],
     master_accum: [[f32; MIXER_BLOCK_SAMPLES]; MASTER_BUS_COUNT],
 }
 
@@ -327,19 +339,24 @@ impl MixerRealtimeKernel {
         reclaim_prod: HeapProd<ReclaimEndpoint>,
         atomics: Arc<SharedMixerAtomics>,
         voicepad: VoicepadRealtimeSource,
+        dj: DjRealtimeSource,
+        apo_sink: Option<ApoRealtimeSink>,
     ) -> Self {
         Self {
             cmd_cons,
             reclaim_prod,
             atomics,
             voicepad,
-            dj_input: None,
+            dj,
+            apo_sink,
             strip_inputs: [const { None }; MAX_TOTAL_STRIPS],
             strip_dsps: std::array::from_fn(|_| StripDspChain::new(TARGET_SAMPLE_RATE)),
             master_dsps: std::array::from_fn(|_| MasterBusDsp::new(TARGET_SAMPLE_RATE)),
             master_outputs: [const { None }; MASTER_BUS_COUNT],
+            cue_output: None,
             strip_scratch: [0.0; MIXER_BLOCK_SAMPLES],
             dj_scratch: [0.0; MIXER_BLOCK_SAMPLES],
+            dj_cue_scratch: [0.0; MIXER_BLOCK_SAMPLES],
             master_accum: [[0.0; MIXER_BLOCK_SAMPLES]; MASTER_BUS_COUNT],
         }
     }
@@ -380,9 +397,14 @@ impl MixerRealtimeKernel {
                         }
                     }
                 }
-                MixerRtCommand::AttachDjInput { cons } => {
-                    if let Some(old) = self.dj_input.replace(cons) {
-                        let _ = self.reclaim_prod.try_push(ReclaimEndpoint::Cons(old));
+                MixerRtCommand::AttachCueOutput { prod } => {
+                    if let Some(old) = self.cue_output.replace(prod) {
+                        let _ = self.reclaim_prod.try_push(ReclaimEndpoint::Prod(old));
+                    }
+                }
+                MixerRtCommand::DetachCueOutput => {
+                    if let Some(old) = self.cue_output.take() {
+                        let _ = self.reclaim_prod.try_push(ReclaimEndpoint::Prod(old));
                     }
                 }
             }
@@ -417,15 +439,12 @@ impl MixerRealtimeKernel {
             }
 
             if slot == INTERNAL_STRIP_SLOT {
-                // Phase 1 Voicepad engine renders directly into the Internal Strip at 48 kHz f32 stereo
+                // Phase 1 Voicepad + Phase 3 DJ Master sum cleanly inside Internal Strip at 48 kHz f32 stereo
                 self.voicepad.render_block_48k(&mut self.strip_scratch);
-
-                // Phase 3 reserved DJ Panel input sums cleanly alongside Voicepad
-                if let Some(dj_cons) = self.dj_input.as_mut() {
-                    let popped = dj_cons.pop_slice(&mut self.dj_scratch);
-                    for i in 0..popped {
-                        self.strip_scratch[i] += self.dj_scratch[i];
-                    }
+                self.dj
+                    .render_block_48k(&mut self.dj_scratch, &mut self.dj_cue_scratch);
+                for i in 0..MIXER_BLOCK_SAMPLES {
+                    self.strip_scratch[i] += self.dj_scratch[i];
                 }
             } else if let Some(cons) = self.strip_inputs[slot].as_mut() {
                 // Clock-drift protection on capture ring buffers
@@ -456,7 +475,14 @@ impl MixerRealtimeKernel {
             strip_atom.publish_meter(stats);
 
             // Route processed strip stereo block simultaneously into enabled Master Buses (A1..B2)
-            let mask = strip_atom.routing_mask.load(Ordering::Relaxed);
+            let mut mask = strip_atom.routing_mask.load(Ordering::Relaxed);
+            // Echo-prevention safeguard: in APO MixAdditive mode, automatically exclude the target mic
+            // hardware strip from Bus B1 so the user's raw mic signal is never doubled!
+            if self.atomics.apo_direct_b1.load(Ordering::Relaxed)
+                && usize::from(self.atomics.apo_excluded_hw_slot.load(Ordering::Relaxed)) == slot
+            {
+                mask &= !(1 << MixerBusId::B1.index());
+            }
             if mask != 0 && (stats.peak_l > 1e-7 || stats.peak_r > 1e-7) {
                 for bus_idx in 0..MASTER_BUS_COUNT {
                     if (mask & (1 << bus_idx)) != 0 {
@@ -469,8 +495,21 @@ impl MixerRealtimeKernel {
             }
         }
 
-        // 4. Process all 5 Master Buses (Mono -> 3-Band EQ -> Gain/Mute -> Soft Limiter tanh)
-        //    and push to their lock-free WASAPI Render ring buffers.
+        // 4. Isolated DJ PFL CUE output:
+        //    - If dedicated headphone device is attached, send strictly to `cue_output`.
+        //    - Otherwise mix exclusively into A1 (main headphones) — NEVER into B1 or B2!
+        if let Some(cue_prod) = self.cue_output.as_mut() {
+            let _ = cue_prod.push_slice(&self.dj_cue_scratch);
+        } else if self.atomics.cue_mix_into_a1.load(Ordering::Relaxed) {
+            let a1_buf = &mut self.master_accum[MixerBusId::A1.index()];
+            for i in 0..MIXER_BLOCK_SAMPLES {
+                a1_buf[i] += self.dj_cue_scratch[i];
+            }
+        }
+
+        // 5. Process all 5 Master Buses (Mono -> 3-Band EQ -> Gain/Mute -> Soft Limiter tanh)
+        //    and push to their lock-free WASAPI Render ring buffers (or APO Direct Mic shared mem for B1).
+        let apo_b1 = self.atomics.apo_direct_b1.load(Ordering::Relaxed);
         for bus_idx in 0..MASTER_BUS_COUNT {
             let master_atom = &self.atomics.masters[bus_idx];
             let params = master_atom.snapshot_params();
@@ -478,7 +517,11 @@ impl MixerRealtimeKernel {
             let stats = self.master_dsps[bus_idx].process_block(buf, &params);
             master_atom.publish_meter(stats);
 
-            if let Some(prod) = self.master_outputs[bus_idx].as_mut() {
+            if bus_idx == MixerBusId::B1.index() && apo_b1 {
+                if let Some(ref sink) = self.apo_sink {
+                    sink.push_stereo_block(buf);
+                }
+            } else if let Some(prod) = self.master_outputs[bus_idx].as_mut() {
                 let _ = prod.push_slice(buf);
             }
         }
@@ -493,16 +536,24 @@ pub struct MixerEngine {
     strip_order: RwLock<Vec<String>>,
     capture_handles: Mutex<HashMap<usize, WasapiStreamHandle>>,
     render_handles: Mutex<[Option<WasapiStreamHandle>; MASTER_BUS_COUNT]>,
+    cue_render_handle: Mutex<Option<WasapiStreamHandle>>,
     active_master_devices: RwLock<[Option<(String, String)>; MASTER_BUS_COUNT]>,
     meter_channel: Arc<Mutex<Option<Channel<MixerMeterFrame>>>>,
     stop_flag: Arc<AtomicBool>,
 }
 
 impl MixerEngine {
+    #[allow(clippy::too_many_arguments)]
     pub fn start(
         initial_mixer: &MixerConfig,
+        initial_apo: &ApoConfig,
+        initial_dj: &DjConfig,
         fallback_a1_device: Option<&str>,
         voicepad_source: VoicepadRealtimeSource,
+        dj_source: DjRealtimeSource,
+        dj_controller: Arc<DjController>,
+        mut dj_reclaim_cons: HeapCons<Arc<DecodedAudio>>,
+        apo_sink: Option<ApoRealtimeSink>,
     ) -> AppResult<Self> {
         let atomics = Arc::new(SharedMixerAtomics::new());
         let (cmd_prod, cmd_cons) = HeapRb::<MixerRtCommand>::new(MIXER_CMD_CAPACITY).split();
@@ -532,6 +583,8 @@ impl MixerEngine {
                     reclaim_prod,
                     atomics_for_dsp,
                     voicepad_source,
+                    dj_source,
+                    apo_sink,
                 );
 
                 let start_instant = Instant::now();
@@ -583,6 +636,7 @@ impl MixerEngine {
             strip_order: RwLock::new(Vec::new()),
             capture_handles: Mutex::new(HashMap::new()),
             render_handles: Mutex::new([const { None }; MASTER_BUS_COUNT]),
+            cue_render_handle: Mutex::new(None),
             active_master_devices: RwLock::new([const { None }; MASTER_BUS_COUNT]),
             meter_channel: Arc::clone(&meter_channel),
             stop_flag: Arc::clone(&stop_flag),
@@ -636,12 +690,19 @@ impl MixerEngine {
             }
         }
 
+        // Sync APO Direct Mic Injection echo-exclusion & B1 sink state
+        engine.sync_apo_routing(initial_mixer, initial_apo);
+
+        // Attach saved DJ isolated headphone CUE output device if configured
+        if let Some(ref cue_dev) = initial_dj.cue_device_id {
+            let _ = engine.set_cue_output_device(Some(cue_dev.clone()));
+        }
+
         // 2. Spawn 45 FPS VU meter telemetry & ring-buffer reclamation thread
         let stop_for_tel = Arc::clone(&stop_flag);
         let atomics_for_tel = Arc::clone(&atomics);
         let meter_chan_for_tel = Arc::clone(&meter_channel);
 
-        // Share live slot map via an inner Arc? Let's keep strip IDs read cleanly via atomics + deterministic IDs.
         thread::Builder::new()
             .name("opensound-mixer-meters".to_string())
             .spawn(move || {
@@ -672,6 +733,39 @@ impl MixerEngine {
             })
             .map_err(|e| {
                 AppError::Audio(format!("Falha ao iniciar thread de medidores VU: {e}"))
+            })?;
+
+        // 3. Spawn 60 FPS DJ Telemetry Channel & decoded-track reclamation thread
+        let stop_for_dj = Arc::clone(&stop_flag);
+        let dj_tel_chan = dj_controller.telemetry_channel();
+        thread::Builder::new()
+            .name("opensound-dj-telemetry".to_string())
+            .spawn(move || {
+                while !stop_for_dj.load(Ordering::Acquire) {
+                    thread::sleep(Duration::from_millis(16)); // ~60 FPS
+
+                    while let Some(buf) = dj_reclaim_cons.try_pop() {
+                        drop(buf);
+                    }
+
+                    let mut clear_chan = false;
+                    if let Ok(guard) = dj_tel_chan.lock() {
+                        if let Some(channel) = guard.as_ref() {
+                            let frame = dj_controller.atomics.take_frame();
+                            if channel.send(frame).is_err() {
+                                clear_chan = true;
+                            }
+                        }
+                    }
+                    if clear_chan {
+                        if let Ok(mut guard) = dj_tel_chan.lock() {
+                            *guard = None;
+                        }
+                    }
+                }
+            })
+            .map_err(|e| {
+                AppError::Audio(format!("Falha ao iniciar thread de telemetria DJ: {e}"))
             })?;
 
         Ok(engine)
@@ -855,6 +949,9 @@ impl MixerEngine {
 
         // Detach old output cleanly
         let _ = self.send_rt_cmd(MixerRtCommand::DetachMasterOutput { bus_idx });
+        if bus_id == MixerBusId::B1 {
+            self.atomics.apo_direct_b1.store(false, Ordering::Release);
+        }
         if let Ok(mut handles) = self.render_handles.lock() {
             handles[bus_idx] = None;
         }
@@ -865,6 +962,16 @@ impl MixerEngine {
         let Some(target_dev) = device_id.filter(|s| !s.trim().is_empty()) else {
             return Ok(None);
         };
+
+        // Phase 3 Block B: Direct Mic Injection (Windows APO) on Bus B1
+        if bus_id == MixerBusId::B1 && target_dev == APO_DIRECT_DEVICE_SENTINEL {
+            self.atomics.apo_direct_b1.store(true, Ordering::Release);
+            let label = "Injeção Direta no Microfone (APO)".to_string();
+            if let Ok(mut active) = self.active_master_devices.write() {
+                active[bus_idx] = Some((APO_DIRECT_DEVICE_SENTINEL.to_string(), label.clone()));
+            }
+            return Ok(Some((APO_DIRECT_DEVICE_SENTINEL.to_string(), label)));
+        }
 
         let (prod, cons) = HeapRb::<f32>::new(AUDIO_RING_SAMPLES).split();
         let (handle, resolved_id, resolved_name) =
@@ -904,10 +1011,72 @@ impl MixerEngine {
         }
     }
 
-    /// Reserved hook for Phase 3 DJ Panel decks to feed directly into the Voicepad & DJ strip.
-    #[allow(dead_code)]
-    pub fn attach_dj_deck_input(&self, cons: HeapCons<f32>) -> AppResult<()> {
-        self.send_rt_cmd(MixerRtCommand::AttachDjInput { cons })
+    /// Synchronizes APO Direct Mic Injection flags and automatic echo-exclusion slot for Bus B1.
+    pub fn sync_apo_routing(&self, mixer_cfg: &MixerConfig, apo_cfg: &ApoConfig) {
+        let b1_is_apo = mixer_cfg
+            .masters
+            .iter()
+            .find(|m| m.id == MixerBusId::B1)
+            .and_then(|m| m.device_id.as_deref())
+            == Some(APO_DIRECT_DEVICE_SENTINEL);
+        let active_apo = apo_cfg.enabled || b1_is_apo;
+        self.atomics
+            .apo_direct_b1
+            .store(active_apo, Ordering::Release);
+
+        // In MixAdditive mode, automatically exclude the hardware strip capturing the same mic
+        // from B1 so the raw mic voice is never injected back on top of itself (zero echo!).
+        let mut excluded_slot = u8::MAX;
+        if active_apo && apo_cfg.mode == ApoInjectionMode::MixAdditive {
+            if let Some(ref target_id) = apo_cfg.target_endpoint_id {
+                for strip in &mixer_cfg.strips {
+                    if strip.kind == StripKind::Hardware {
+                        if let Some(ref strip_dev) = strip.device_id {
+                            if strip_dev.eq_ignore_ascii_case(target_id)
+                                || strip_dev == DEFAULT_DEVICE_SENTINEL
+                            {
+                                if let Some(slot) = Self::slot_index_for_strip_id(&strip.id) {
+                                    excluded_slot = slot as u8;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        self.atomics
+            .apo_excluded_hw_slot
+            .store(excluded_slot, Ordering::Release);
+    }
+
+    /// Configures the isolated DJ PFL headphone output (`None` or `"a1"` routes safely into A1 only,
+    /// NEVER leaking to B1/B2; any specific WASAPI render device ID opens a dedicated headphone stream).
+    pub fn set_cue_output_device(
+        &self,
+        device_id: Option<String>,
+    ) -> AppResult<Option<(String, String)>> {
+        let _ = self.send_rt_cmd(MixerRtCommand::DetachCueOutput);
+        if let Ok(mut guard) = self.cue_render_handle.lock() {
+            *guard = None;
+        }
+
+        let clean = device_id.filter(|s| !s.trim().is_empty() && s != "a1");
+        let Some(target_dev) = clean else {
+            self.atomics.cue_mix_into_a1.store(true, Ordering::Release);
+            return Ok(None);
+        };
+
+        let (prod, cons) = HeapRb::<f32>::new(AUDIO_RING_SAMPLES).split();
+        let (handle, resolved_id, resolved_name) =
+            wasapi::spawn_wasapi_render("DJ-CUE", Some(target_dev), cons)?;
+
+        self.atomics.cue_mix_into_a1.store(false, Ordering::Release);
+        self.send_rt_cmd(MixerRtCommand::AttachCueOutput { prod })?;
+        if let Ok(mut guard) = self.cue_render_handle.lock() {
+            *guard = Some(handle);
+        }
+        Ok(Some((resolved_id, resolved_name)))
     }
 }
 
@@ -921,6 +1090,9 @@ impl Drop for MixerEngine {
             for slot in renders.iter_mut() {
                 *slot = None;
             }
+        }
+        if let Ok(mut cue) = self.cue_render_handle.lock() {
+            *cue = None;
         }
     }
 }

@@ -7,6 +7,8 @@ export interface AppConfig {
   masterVolume: number;
   outputDevice: string | null;
   mixer: MixerConfig;
+  apo: ApoConfig;
+  dj: DjConfig;
 }
 
 export interface HotCue {
@@ -251,4 +253,179 @@ export interface UpdateMasterParamsPayload {
   muted?: boolean;
   mono?: boolean;
   eq?: EqSettings;
+}
+
+// -----------------------------------------------------------------------------
+// Phase 3 (Block B): Native Windows APO Direct Microphone Injection Types
+// -----------------------------------------------------------------------------
+
+export type ApoInjectionMode = "passThrough" | "mixAdditive" | "replaceWithBus";
+
+export type ApoEndpointStatus =
+  | "active"
+  | "waitingAudio"
+  | "notInstalled"
+  | "enhancementsDisabled"
+  | "needsReapply";
+
+export interface ApoMicInfo {
+  endpointId: string;
+  name: string;
+  isDefault: boolean;
+  status: ApoEndpointStatus;
+}
+
+export interface ApoConfig {
+  enabled: boolean;
+  mode: ApoInjectionMode;
+  targetEndpointId: string | null;
+  targetEndpointName: string | null;
+}
+
+export interface ApoStatusSnapshot {
+  dllAvailable: boolean;
+  sharedMemGlobal: boolean;
+  apoFlowing: boolean;
+  micSampleRate: number;
+  micChannels: number;
+  anyInstalled: boolean;
+  config: ApoConfig;
+  microphones: ApoMicInfo[];
+}
+
+// -----------------------------------------------------------------------------
+// Phase 3 (Block A): Live Battle DJ Dual-Deck, FX Rack, Keyboard & MIDI Types
+// -----------------------------------------------------------------------------
+
+export type DeckId = "A" | "B";
+export type CrossfaderCurve = "smooth" | "scratchCut";
+export type VinylBrakeSpeed = "short" | "medium" | "long";
+export type DjFxType = "echo" | "reverb" | "flanger" | "gater";
+export type DjFxTarget = "deckA" | "deckB" | "master";
+
+export interface WaveformPeak {
+  peak: number;
+  low: number;
+  high: number;
+}
+
+export interface DjDeckLoadedPayload {
+  deck: DeckId;
+  itemId: string;
+  name: string;
+  relativePath: string;
+  durationMs: number;
+  bpm: number;
+  hotCues: HotCue[];
+  peaks: WaveformPeak[];
+}
+
+export interface DjDeckTelemetry {
+  loaded: boolean;
+  playing: boolean;
+  positionMs: number;
+  slipPositionMs: number;
+  durationMs: number;
+  effectiveBpm: number;
+  baseBpm: number;
+  pitchPercent: number;
+  speed: number;
+  platterAngleRad: number;
+  slipEnabled: boolean;
+  slipActive: boolean;
+  keyLock: boolean;
+  cueEnabled: boolean;
+  loopActive: boolean;
+  loopStartMs: number;
+  loopEndMs: number;
+  loopBeats: number;
+  rollActive: boolean;
+  beatCutActive: boolean;
+  reverseActive: boolean;
+  echoOutActive: boolean;
+  peakL: number;
+  peakR: number;
+}
+
+export interface DjTelemetryFrame {
+  deckA: DjDeckTelemetry;
+  deckB: DjDeckTelemetry;
+  crossfader: number;
+  masterPeakL: number;
+  masterPeakR: number;
+  cuePeakL: number;
+  cuePeakR: number;
+}
+
+export interface DjDeckParamsPayload {
+  deck: DeckId;
+  gainDb?: number;
+  pitchPercent?: number;
+  eqLowDb?: number;
+  eqMidDb?: number;
+  eqHighDb?: number;
+  killLow?: boolean;
+  killMid?: boolean;
+  killHigh?: boolean;
+  filter?: number;
+  slipEnabled?: boolean;
+  keyLock?: boolean;
+  cueEnabled?: boolean;
+}
+
+export interface DjKeyboardBindings {
+  deckACues: [string, string, string, string];
+  deckBCues: [string, string, string, string];
+  deckABeatCut: string;
+  deckBBeatCut: string;
+  deckARoll8: string;
+  deckARoll16: string;
+  deckBRoll8: string;
+  deckBRoll16: string;
+  deckABackspin: string;
+  deckBBackspin: string;
+  deckABrake: string;
+  deckBBrake: string;
+  deckAReverse: string;
+  deckBReverse: string;
+  crossfaderLeft: string;
+  crossfaderCenter: string;
+  crossfaderRight: string;
+  miniDockKeys: [string, string, string, string, string, string];
+}
+
+export interface MidiMapping {
+  id: string;
+  statusType: number;
+  channel: number;
+  control: number;
+  action: string;
+}
+
+export interface MidiDeviceInfo {
+  index: number;
+  name: string;
+}
+
+export interface MidiLearnEvent {
+  statusType: number;
+  channel: number;
+  control: number;
+  value: number;
+  label: string;
+}
+
+export interface DjConfig {
+  crossfaderCurve: CrossfaderCurve;
+  eqKillMomentary: boolean;
+  brakeSpeed: VinylBrakeSpeed;
+  cueDeviceId: string | null;
+  cueDeviceName: string | null;
+  cueMix: number;
+  cueVolume: number;
+  keyboardModeEnabled: boolean;
+  keybindings: DjKeyboardBindings;
+  miniDockIds: string[];
+  midiDeviceName: string | null;
+  midiMappings: MidiMapping[];
 }

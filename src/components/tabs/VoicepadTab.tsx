@@ -257,7 +257,7 @@ const TrackRow = React.memo<TrackRowProps>(
             <button
               type="button"
               onClick={() => onSendToDeck("A", track)}
-              title="Preparar para Deck A (integração na Fase 3)"
+              title="Carregar faixa imediatamente no Deck A do Painel DJ"
               className="px-2 py-1 rounded-[3px] bg-chassis-800 hover:bg-chassis-700 border border-chassis-600 text-signal-blue text-[10px] font-mono font-semibold flex items-center gap-1"
             >
               <Disc3 className="w-3 h-3" />
@@ -266,7 +266,7 @@ const TrackRow = React.memo<TrackRowProps>(
             <button
               type="button"
               onClick={() => onSendToDeck("B", track)}
-              title="Preparar para Deck B (integração na Fase 3)"
+              title="Carregar faixa imediatamente no Deck B do Painel DJ"
               className="px-2 py-1 rounded-[3px] bg-chassis-800 hover:bg-chassis-700 border border-chassis-600 text-signal-amber text-[10px] font-mono font-semibold flex items-center gap-1"
             >
               <Disc3 className="w-3 h-3" />
@@ -325,7 +325,7 @@ export const VoicepadTab: React.FC = () => {
   const deleteSound = useAppStore((s) => s.deleteSound);
   const refreshLibrary = useAppStore((s) => s.refreshLibrary);
   const setDownloadModalOpen = useAppStore((s) => s.setDownloadModalOpen);
-  const pushToast = useAppStore((s) => s.pushToast);
+  const loadTrackToDeck = useAppStore((s) => s.loadTrackToDeck);
 
   const [query, setQuery] = useState("");
   const [section, setSection] = useState<SectionFilter>("all");
@@ -412,12 +412,9 @@ export const VoicepadTab: React.FC = () => {
 
   const handleSendToDeck = useCallback(
     (deck: "A" | "B", item: SoundItem) => {
-      pushToast(
-        "info",
-        `Faixa "${item.name}" marcada para Deck ${deck}. O roteamento de decks será ativado na Fase 3.`
-      );
+      void loadTrackToDeck(deck, item.id, true);
     },
-    [pushToast]
+    [loadTrackToDeck]
   );
 
   const handleDelete = useCallback(

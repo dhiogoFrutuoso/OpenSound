@@ -1,18 +1,82 @@
-import React, { useEffect } from "react";
+import React, { useEffect, useState } from "react";
 import {
+  AlertTriangle,
+  Cable,
   CheckCircle2,
   Cpu,
   Download,
   ExternalLink,
   FolderCog,
   HardDrive,
+  Keyboard,
   Loader2,
+  Mic,
   RefreshCw,
+  RotateCcw,
   ShieldCheck,
   Speaker,
   XCircle,
 } from "lucide-react";
 import { useAppStore } from "../../store/useAppStore";
+import type {
+  ApoEndpointStatus,
+  ApoInjectionMode,
+  DjKeyboardBindings,
+} from "../../types";
+
+const DEFAULT_DJ_KEYBINDINGS: DjKeyboardBindings = {
+  deckACues: ["Digit1", "Digit2", "Digit3", "Digit4"],
+  deckBCues: ["Digit5", "Digit6", "Digit7", "Digit8"],
+  deckABeatCut: "KeyQ",
+  deckBBeatCut: "KeyP",
+  deckARoll8: "KeyW",
+  deckARoll16: "KeyE",
+  deckBRoll8: "KeyI",
+  deckBRoll16: "KeyO",
+  deckABackspin: "KeyA",
+  deckBBackspin: "KeyL",
+  deckABrake: "KeyS",
+  deckBBrake: "KeyK",
+  deckAReverse: "KeyD",
+  deckBReverse: "KeyJ",
+  crossfaderLeft: "ArrowLeft",
+  crossfaderCenter: "ArrowDown",
+  crossfaderRight: "ArrowRight",
+  miniDockKeys: ["F1", "F2", "F3", "F4", "F5", "F6"],
+};
+
+function apoStatusBadge(status: ApoEndpointStatus): {
+  label: string;
+  classes: string;
+} {
+  switch (status) {
+    case "active":
+      return {
+        label: "APO Ativo no Microfone",
+        classes: "border-signal-green/50 text-signal-green bg-signal-green/10",
+      };
+    case "waitingAudio":
+      return {
+        label: "Instalado · Aguardando Áudio",
+        classes: "border-signal-amber/50 text-signal-amber bg-signal-amber/10",
+      };
+    case "enhancementsDisabled":
+      return {
+        label: "Aprimoramentos Desativados",
+        classes: "border-signal-red/60 text-signal-red bg-signal-red/10",
+      };
+    case "needsReapply":
+      return {
+        label: "Precisa Reaplicar (Win Update)",
+        classes: "border-signal-red/60 text-signal-red bg-signal-red/10",
+      };
+    default:
+      return {
+        label: "Não Instalado",
+        classes: "border-chassis-700 text-ink-muted bg-chassis-900",
+      };
+  }
+}
 
 export const SettingsTab: React.FC = () => {
   const config = useAppStore((s) => s.config);
@@ -22,6 +86,9 @@ export const SettingsTab: React.FC = () => {
   const binaryStatus = useAppStore((s) => s.binaryStatus);
   const binaryProgress = useAppStore((s) => s.binaryProgress);
   const installingBinaries = useAppStore((s) => s.installingBinaries);
+  const apoStatus = useAppStore((s) => s.apoStatus);
+  const apoBusy = useAppStore((s) => s.apoBusy);
+  const djConfig = useAppStore((s) => s.djConfig);
 
   const pickLibraryDirectory = useAppStore((s) => s.pickLibraryDirectory);
   const openLibraryInExplorer = useAppStore((s) => s.openLibraryInExplorer);
@@ -29,16 +96,146 @@ export const SettingsTab: React.FC = () => {
   const installBinaries = useAppStore((s) => s.installBinaries);
   const setOutputDevice = useAppStore((s) => s.setOutputDevice);
   const refreshDevices = useAppStore((s) => s.refreshDevices);
+  const refreshApoStatus = useAppStore((s) => s.refreshApoStatus);
+  const installApoMicrophone = useAppStore((s) => s.installApoMicrophone);
+  const uninstallApoMicrophone = useAppStore((s) => s.uninstallApoMicrophone);
+  const setApoMode = useAppStore((s) => s.setApoMode);
+  const openVbCablePage = useAppStore((s) => s.openVbCablePage);
+  const updateDjConfig = useAppStore((s) => s.updateDjConfig);
+
+  const [selectedMicId, setSelectedMicId] = useState<string>("");
+  const [selectedApoMode, setSelectedApoMode] =
+    useState<ApoInjectionMode>("mixAdditive");
+  const [capturingBinding, setCapturingBinding] = useState<string | null>(null);
 
   useEffect(() => {
     void checkBinaries();
-  }, [checkBinaries]);
+    void refreshApoStatus();
+  }, [checkBinaries, refreshApoStatus]);
+
+  useEffect(() => {
+    if (!apoStatus) return;
+    setSelectedApoMode(
+      apoStatus.config.mode === "passThrough"
+        ? "mixAdditive"
+        : apoStatus.config.mode
+    );
+    if (!selectedMicId) {
+      const target =
+        apoStatus.config.targetEndpointId ??
+        apoStatus.microphones.find((m) => m.isDefault)?.endpointId ??
+        apoStatus.microphones[0]?.endpointId ??
+        "";
+      if (target) setSelectedMicId(target);
+    }
+  }, [apoStatus, selectedMicId]);
+
+  // Capture key for DJ keyboard shortcut customization
+  useEffect(() => {
+    if (!capturingBinding || !djConfig) return;
+    const onKey = (e: KeyboardEvent) => {
+      e.preventDefault();
+      e.stopPropagation();
+      if (e.code === "Escape") {
+        setCapturingBinding(null);
+        return;
+      }
+      const nextKb: DjKeyboardBindings = {
+        ...djConfig.keybindings,
+        deckACues: [...djConfig.keybindings.deckACues] as [
+          string,
+          string,
+          string,
+          string,
+        ],
+        deckBCues: [...djConfig.keybindings.deckBCues] as [
+          string,
+          string,
+          string,
+          string,
+        ],
+        miniDockKeys: [...djConfig.keybindings.miniDockKeys] as [
+          string,
+          string,
+          string,
+          string,
+          string,
+          string,
+        ],
+      };
+
+      if (capturingBinding.startsWith("deckACues.")) {
+        nextKb.deckACues[Number(capturingBinding.split(".")[1])] = e.code;
+      } else if (capturingBinding.startsWith("deckBCues.")) {
+        nextKb.deckBCues[Number(capturingBinding.split(".")[1])] = e.code;
+      } else if (capturingBinding.startsWith("miniDockKeys.")) {
+        nextKb.miniDockKeys[Number(capturingBinding.split(".")[1])] = e.code;
+      } else {
+        (nextKb as unknown as Record<string, string>)[capturingBinding] =
+          e.code;
+      }
+
+      void updateDjConfig({ ...djConfig, keybindings: nextKb });
+      setCapturingBinding(null);
+    };
+    window.addEventListener("keydown", onKey, true);
+    return () => window.removeEventListener("keydown", onKey, true);
+  }, [capturingBinding, djConfig, updateDjConfig]);
 
   const sfxCount = items.filter((i) => i.category === "efeitos").length;
   const songsCount = items.filter((i) => i.category === "sons").length;
   const missingAnyBinary =
     binaryStatus !== null &&
     (!binaryStatus.ytDlpInstalled || !binaryStatus.ffmpegInstalled);
+
+  const selectedMic =
+    apoStatus?.microphones.find((m) => m.endpointId === selectedMicId) ?? null;
+  const selectedMicInstalled =
+    selectedMic !== null &&
+    (selectedMic.status === "active" ||
+      selectedMic.status === "waitingAudio" ||
+      selectedMic.status === "enhancementsDisabled");
+
+  const kb = djConfig?.keybindings ?? DEFAULT_DJ_KEYBINDINGS;
+  const keyBindingRows: Array<{ id: string; label: string; code: string }> = [
+    { id: "deckACues.0", label: "Deck A · Hot Cue 1", code: kb.deckACues[0] },
+    { id: "deckACues.1", label: "Deck A · Hot Cue 2", code: kb.deckACues[1] },
+    { id: "deckACues.2", label: "Deck A · Hot Cue 3", code: kb.deckACues[2] },
+    { id: "deckACues.3", label: "Deck A · Hot Cue 4", code: kb.deckACues[3] },
+    { id: "deckBCues.0", label: "Deck B · Hot Cue 1", code: kb.deckBCues[0] },
+    { id: "deckBCues.1", label: "Deck B · Hot Cue 2", code: kb.deckBCues[1] },
+    { id: "deckBCues.2", label: "Deck B · Hot Cue 3", code: kb.deckBCues[2] },
+    { id: "deckBCues.3", label: "Deck B · Hot Cue 4", code: kb.deckBCues[3] },
+    { id: "deckABeatCut", label: "Deck A · Beat Cut", code: kb.deckABeatCut },
+    { id: "deckBBeatCut", label: "Deck B · Beat Cut", code: kb.deckBBeatCut },
+    { id: "deckARoll8", label: "Deck A · Roll 1/8", code: kb.deckARoll8 },
+    { id: "deckARoll16", label: "Deck A · Roll 1/16", code: kb.deckARoll16 },
+    { id: "deckBRoll8", label: "Deck B · Roll 1/8", code: kb.deckBRoll8 },
+    { id: "deckBRoll16", label: "Deck B · Roll 1/16", code: kb.deckBRoll16 },
+    { id: "deckABackspin", label: "Deck A · Backspin", code: kb.deckABackspin },
+    { id: "deckBBackspin", label: "Deck B · Backspin", code: kb.deckBBackspin },
+    { id: "deckABrake", label: "Deck A · Vinyl Brake", code: kb.deckABrake },
+    { id: "deckBBrake", label: "Deck B · Vinyl Brake", code: kb.deckBBrake },
+    { id: "deckAReverse", label: "Deck A · Reverse", code: kb.deckAReverse },
+    { id: "deckBReverse", label: "Deck B · Reverse", code: kb.deckBReverse },
+    { id: "crossfaderLeft", label: "Crossfader ← A", code: kb.crossfaderLeft },
+    {
+      id: "crossfaderCenter",
+      label: "Crossfader Centro",
+      code: kb.crossfaderCenter,
+    },
+    {
+      id: "crossfaderRight",
+      label: "Crossfader B →",
+      code: kb.crossfaderRight,
+    },
+    { id: "miniDockKeys.0", label: "Mini-Dock Pad 1", code: kb.miniDockKeys[0] },
+    { id: "miniDockKeys.1", label: "Mini-Dock Pad 2", code: kb.miniDockKeys[1] },
+    { id: "miniDockKeys.2", label: "Mini-Dock Pad 3", code: kb.miniDockKeys[2] },
+    { id: "miniDockKeys.3", label: "Mini-Dock Pad 4", code: kb.miniDockKeys[3] },
+    { id: "miniDockKeys.4", label: "Mini-Dock Pad 5", code: kb.miniDockKeys[4] },
+    { id: "miniDockKeys.5", label: "Mini-Dock Pad 6", code: kb.miniDockKeys[5] },
+  ];
 
   return (
     <div className="h-full overflow-y-auto p-4">
@@ -49,14 +246,224 @@ export const SettingsTab: React.FC = () => {
               Configurações do Sistema
             </h1>
             <p className="text-[12px] text-ink-muted mt-0.5">
-              Diretório da biblioteca viva, binários de extração e motor de
-              áudio lock-free.
+              Saída Virtual / Injeção Direta APO, Biblioteca Viva, Binários CLI,
+              Motor de Áudio e Atalhos DJ.
             </p>
           </div>
           <span className="text-[10px] font-mono text-ink-muted">
             %APPDATA%\OpenSound\
           </span>
         </div>
+
+        {/* MODULE 0: Saída Virtual / Injeção Direta no Microfone (Windows APO — Sem VB-CABLE) */}
+        <section className="rounded-[4px] bg-chassis-900 border border-chassis-700 overflow-hidden">
+          <div className="px-4 py-2.5 border-b border-chassis-700 bg-chassis-950 flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-center gap-2">
+              <Mic className="w-3.5 h-3.5 text-signal-amber" />
+              <h2 className="text-[11px] font-mono uppercase tracking-[0.08em] text-ink-primary font-semibold">
+                Saída Virtual / Injeção Direta no Microfone (Windows APO — Sem
+                VB-CABLE)
+              </h2>
+            </div>
+
+            <div className="flex items-center gap-2">
+              {selectedMic && (
+                <span
+                  className={`text-[9.5px] font-mono uppercase px-2 py-0.5 rounded-[2px] border ${
+                    apoStatusBadge(selectedMic.status).classes
+                  }`}
+                >
+                  {apoStatusBadge(selectedMic.status).label}
+                </span>
+              )}
+              <button
+                type="button"
+                onClick={() => void refreshApoStatus()}
+                className="flex items-center gap-1 px-2 py-1 rounded-[3px] bg-chassis-800 hover:bg-chassis-700 border border-chassis-600 text-[10.5px] text-ink-secondary hover:text-ink-primary"
+              >
+                <RefreshCw className="w-3 h-3" />
+                <span>Status</span>
+              </button>
+            </div>
+          </div>
+
+          <div className="p-4 space-y-3">
+            <p className="text-[12px] text-ink-secondary leading-relaxed">
+              O módulo nativo{" "}
+              <code className="font-mono text-ink-primary">
+                OpenSoundAPO.dll
+              </code>{" "}
+              injeta o barramento{" "}
+              <code className="font-mono text-signal-amber">B1</code>{" "}
+              (Voicepad, Painel DJ e Mixador) diretamente no seu microfone
+              padrão do Windows em User-Mode. Se o OpenSound estiver fechado, o
+              APO entra automaticamente em{" "}
+              <span className="text-signal-green font-medium">
+                Pass-Through seguro
+              </span>{" "}
+              e seu microfone nunca fica mudo.
+            </p>
+
+            {apoStatus && !apoStatus.dllAvailable && (
+              <div className="p-2.5 rounded-[3px] bg-well border border-signal-red/50 text-[11px] text-signal-red flex items-center gap-2">
+                <AlertTriangle className="w-4 h-4 shrink-0" />
+                <span>
+                  OpenSoundAPO.dll não localizado na pasta resources da
+                  instalação.
+                </span>
+              </div>
+            )}
+
+            {/* Physical Microphone Selector + Injection Mode */}
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+              <div className="rounded-[3px] bg-well border border-chassis-700 p-3 space-y-1.5">
+                <label
+                  htmlFor="apo-mic-select"
+                  className="text-[9.5px] font-mono uppercase tracking-[0.08em] text-ink-muted block"
+                >
+                  Microfone Físico Alvo
+                </label>
+                <select
+                  id="apo-mic-select"
+                  value={selectedMicId}
+                  onChange={(e) => setSelectedMicId(e.target.value)}
+                  className="w-full h-8 px-2 rounded-[2px] bg-chassis-900 border border-chassis-600 text-[12px] text-ink-primary focus:outline-none focus:border-signal-amber"
+                >
+                  {(apoStatus?.microphones ?? []).length === 0 && (
+                    <option value="" className="bg-chassis-900">
+                      Nenhum microfone físico encontrado
+                    </option>
+                  )}
+                  {(apoStatus?.microphones ?? []).map((mic) => (
+                    <option
+                      key={mic.endpointId}
+                      value={mic.endpointId}
+                      className="bg-chassis-900"
+                    >
+                      {mic.name}
+                      {mic.isDefault ? " (Padrão)" : ""}
+                    </option>
+                  ))}
+                </select>
+                {apoStatus && apoStatus.micSampleRate > 0 && (
+                  <p className="text-[10px] font-mono tabular-nums text-ink-muted">
+                    Formato detectado pelo APO:{" "}
+                    {(apoStatus.micSampleRate / 1000).toFixed(1)} kHz ·{" "}
+                    {apoStatus.micChannels === 1
+                      ? "Mono"
+                      : `${apoStatus.micChannels}ch`}
+                  </p>
+                )}
+              </div>
+
+              <div className="rounded-[3px] bg-well border border-chassis-700 p-3 space-y-1.5">
+                <span className="text-[9.5px] font-mono uppercase tracking-[0.08em] text-ink-muted block">
+                  Modo de Injeção do Barramento B1
+                </span>
+                <div className="grid grid-cols-2 gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSelectedApoMode("mixAdditive");
+                      if (apoStatus?.config.enabled) {
+                        void setApoMode("mixAdditive", true);
+                      }
+                    }}
+                    className={`p-2 rounded-[2px] border text-left transition-colors duration-75 ${
+                      selectedApoMode === "mixAdditive"
+                        ? "bg-signal-amber/15 border-signal-amber text-ink-primary"
+                        : "bg-chassis-900 border-chassis-700 text-ink-secondary hover:text-ink-primary"
+                    }`}
+                  >
+                    <p className="text-[11px] font-semibold">
+                      Modo Soma (Padrão)
+                    </p>
+                    <p className="text-[9.5px] text-ink-muted leading-tight mt-0.5">
+                      Soma B1 ao mic bruto (sem eco)
+                    </p>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSelectedApoMode("replaceWithBus");
+                      if (apoStatus?.config.enabled) {
+                        void setApoMode("replaceWithBus", true);
+                      }
+                    }}
+                    className={`p-2 rounded-[2px] border text-left transition-colors duration-75 ${
+                      selectedApoMode === "replaceWithBus"
+                        ? "bg-signal-blue/15 border-signal-blue text-ink-primary"
+                        : "bg-chassis-900 border-chassis-700 text-ink-secondary hover:text-ink-primary"
+                    }`}
+                  >
+                    <p className="text-[11px] font-semibold">Modo Processado</p>
+                    <p className="text-[9.5px] text-ink-muted leading-tight mt-0.5">
+                      Usa Gate/Comp/EQ do OpenSound na voz
+                    </p>
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            {/* Action Buttons: Install / Reapply + 1-Click Restore Original + Optional VB-CABLE */}
+            <div className="flex flex-wrap items-center justify-between gap-2.5 pt-1">
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  disabled={apoBusy || !selectedMic || !apoStatus?.dllAvailable}
+                  onClick={() => {
+                    if (!selectedMic) return;
+                    void installApoMicrophone(
+                      selectedMic.endpointId,
+                      selectedMic.name,
+                      selectedApoMode
+                    );
+                  }}
+                  className="flex items-center gap-1.5 px-3.5 py-1.5 rounded-[3px] bg-signal-amber hover:bg-[#fbbf24] text-chassis-950 text-[12px] font-semibold disabled:opacity-45"
+                >
+                  {apoBusy ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <Mic className="w-3.5 h-3.5" />
+                  )}
+                  <span>
+                    {selectedMic?.status === "needsReapply"
+                      ? "Reaplicar no Microfone (UAC)"
+                      : selectedMicInstalled
+                        ? "Reativar / Atualizar no Microfone"
+                        : "Ativar no Microfone (UAC)"}
+                  </span>
+                </button>
+
+                {selectedMic &&
+                  (selectedMicInstalled ||
+                    selectedMic.status === "needsReapply") && (
+                    <button
+                      type="button"
+                      disabled={apoBusy}
+                      onClick={() =>
+                        void uninstallApoMicrophone(selectedMic.endpointId)
+                      }
+                      className="flex items-center gap-1.5 px-3 py-1.5 rounded-[3px] bg-chassis-800 hover:bg-signal-red/20 border border-signal-red/50 text-signal-red text-[12px] font-medium disabled:opacity-45"
+                    >
+                      <RotateCcw className="w-3.5 h-3.5" />
+                      <span>Desativar e Restaurar Microfone</span>
+                    </button>
+                  )}
+              </div>
+
+              <button
+                type="button"
+                onClick={() => void openVbCablePage()}
+                className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-[3px] bg-well hover:bg-chassis-800 border border-chassis-700 text-[11px] text-ink-secondary hover:text-ink-primary"
+              >
+                <Cable className="w-3.5 h-3.5 text-ink-muted" />
+                <span>Alternativa: VB-CABLE (B1 + B2)</span>
+                <ExternalLink className="w-3 h-3 text-ink-muted" />
+              </button>
+            </div>
+          </div>
+        </section>
 
         {/* MODULE 1: Live Library Directory & Watcher */}
         <section className="rounded-[4px] bg-chassis-900 border border-chassis-700 overflow-hidden">
@@ -114,7 +521,7 @@ export const SettingsTab: React.FC = () => {
               </div>
               <div className="rounded-[3px] bg-chassis-950 border border-chassis-700 p-2.5">
                 <p className="text-[10px] font-mono uppercase text-ink-muted">
-                  /sons (Streaming)
+                  /sons (Decks &amp; Beats)
                 </p>
                 <p className="text-[14px] font-mono tabular-nums font-semibold text-ink-primary mt-0.5">
                   {songsCount} faixa(s)
@@ -125,21 +532,10 @@ export const SettingsTab: React.FC = () => {
                   Metadados Portáteis
                 </p>
                 <p className="text-[11px] font-mono text-signal-blue mt-1">
-                  library.json (relativo)
+                  library.json (BPM + Cues)
                 </p>
               </div>
             </div>
-
-            <p className="text-[11px] text-ink-muted">
-              Arquivos <code className="font-mono text-ink-secondary">.mp3</code>
-              , <code className="font-mono text-ink-secondary">.wav</code>,{" "}
-              <code className="font-mono text-ink-secondary">.ogg</code> e{" "}
-              <code className="font-mono text-ink-secondary">.flac</code>{" "}
-              colocados manualmente em{" "}
-              <code className="font-mono text-ink-secondary">/efeitos</code> ou{" "}
-              <code className="font-mono text-ink-secondary">/sons</code> são
-              sincronizados automaticamente.
-            </p>
           </div>
         </section>
 
@@ -187,7 +583,6 @@ export const SettingsTab: React.FC = () => {
 
           <div className="p-4 space-y-3">
             <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
-              {/* yt-dlp */}
               <div className="rounded-[3px] bg-well border border-chassis-700 p-3 flex items-start gap-2.5">
                 {binaryStatus?.ytDlpInstalled ? (
                   <CheckCircle2 className="w-4 h-4 text-signal-green shrink-0 mt-0.5" />
@@ -216,7 +611,6 @@ export const SettingsTab: React.FC = () => {
                 </div>
               </div>
 
-              {/* ffmpeg */}
               <div className="rounded-[3px] bg-well border border-chassis-700 p-3 flex items-start gap-2.5">
                 {binaryStatus?.ffmpegInstalled ? (
                   <CheckCircle2 className="w-4 h-4 text-signal-green shrink-0 mt-0.5" />
@@ -273,7 +667,7 @@ export const SettingsTab: React.FC = () => {
             <div className="flex items-center gap-2">
               <Cpu className="w-3.5 h-3.5 text-signal-green" />
               <h2 className="text-[11px] font-mono uppercase tracking-[0.08em] text-ink-primary font-semibold">
-                Motor de Áudio Lock-Free (WASAPI + ringbuf + rubato + Symphonia)
+                Motor de Áudio Lock-Free (WASAPI + Pure Rust DJ DSP + APO)
               </h2>
             </div>
             <span className="text-[10px] font-mono tabular-nums text-ink-muted">
@@ -312,11 +706,70 @@ export const SettingsTab: React.FC = () => {
           </div>
         </section>
 
+        {/* MODULE 4: Customizable DJ Keyboard Performance Bindings */}
+        <section className="rounded-[4px] bg-chassis-900 border border-chassis-700 overflow-hidden">
+          <div className="px-4 py-2.5 border-b border-chassis-700 bg-chassis-950 flex items-center justify-between gap-3">
+            <div className="flex items-center gap-2">
+              <Keyboard className="w-3.5 h-3.5 text-signal-blue" />
+              <h2 className="text-[11px] font-mono uppercase tracking-[0.08em] text-ink-primary font-semibold">
+                Atalhos do Modo Teclado DJ (Customizáveis)
+              </h2>
+            </div>
+
+            <button
+              type="button"
+              onClick={() => {
+                if (djConfig) {
+                  void updateDjConfig({
+                    ...djConfig,
+                    keybindings: DEFAULT_DJ_KEYBINDINGS,
+                  });
+                }
+              }}
+              className="flex items-center gap-1 px-2.5 py-1 rounded-[3px] bg-chassis-800 hover:bg-chassis-700 border border-chassis-600 text-[10.5px] text-ink-secondary hover:text-ink-primary"
+            >
+              <RotateCcw className="w-3 h-3" />
+              <span>Restaurar Padrão</span>
+            </button>
+          </div>
+
+          <div className="p-4">
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-1.5">
+              {keyBindingRows.map((row) => {
+                const isCapturing = capturingBinding === row.id;
+                return (
+                  <div
+                    key={row.id}
+                    className="px-2.5 py-1.5 rounded-[3px] bg-well border border-chassis-700 flex items-center justify-between gap-2"
+                  >
+                    <span className="text-[10.5px] text-ink-secondary truncate">
+                      {row.label}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setCapturingBinding(isCapturing ? null : row.id)
+                      }
+                      className={`px-2 py-0.5 rounded-[2px] border text-[10px] font-mono font-semibold shrink-0 ${
+                        isCapturing
+                          ? "bg-signal-amber text-chassis-950 border-signal-amber"
+                          : "bg-chassis-900 border-chassis-600 text-ink-primary hover:border-signal-amber"
+                      }`}
+                    >
+                      {isCapturing ? "PRESSIONE..." : row.code}
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        </section>
+
         {/* Footer System Spec */}
         <div className="px-3.5 py-2.5 rounded-[4px] bg-chassis-950 border border-chassis-700/70 flex flex-wrap items-center justify-between gap-3 text-[11px] font-mono text-ink-muted">
           <div className="flex items-center gap-2">
             <ShieldCheck className="w-3.5 h-3.5 text-signal-amber" />
-            <span>OpenSound v0.2.1 (Fase 2) | dev.opensound.app</span>
+            <span>OpenSound v0.3.0 (Fase 3) | dev.opensound.app</span>
           </div>
           <span>Licença MIT</span>
         </div>

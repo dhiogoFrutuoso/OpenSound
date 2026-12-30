@@ -1,6 +1,6 @@
 [package]
 name = "opensound"
-version = "0.2.1"
+version = "0.3.0"
 description = "OpenSound - Open-source low-latency Windows soundboard, mixer, and DJ studio"
 authors = ["OpenSound Contributors"]
 license = "MIT"
@@ -19,11 +19,12 @@ tauri = { version = "2", features = [] }
 tauri-plugin-dialog = "2"
 tauri-plugin-global-shortcut = "2"
 
-# Audio engine (48kHz f32 stereo lock-free polyphonic playback, mixing, DSP & resampling)
+# Audio engine (48kHz f32 stereo lock-free polyphonic playback, mixing, DSP, DJ & MIDI)
 ringbuf = "0.4"
 atomic_float = "1"
 rubato = "0.16"
 symphonia = { version = "0.5", features = ["mp3", "wav", "ogg", "flac", "pcm", "vorbis", "aac", "isomp4"] }
+midir = "0.10"
 
 # Typed errors
 thiserror = "2"
@@ -57,10 +58,16 @@ windows = { version = "0.58", features = [
     "Win32_Media_KernelStreaming",
     "Win32_Media_Multimedia",
     "Win32_Security",
+    "Win32_Security_Authorization",
     "Win32_System_Com",
     "Win32_System_Com_StructuredStorage",
     "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_Memory",
+    "Win32_System_Registry",
+    "Win32_System_Services",
+    "Win32_System_SystemInformation",
     "Win32_System_Threading",
     "Win32_System_Variant",
+    "Win32_UI_Shell",
     "Win32_UI_Shell_PropertiesSystem",
 ] }

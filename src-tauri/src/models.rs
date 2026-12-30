@@ -26,6 +26,10 @@ pub struct AppConfig {
     pub output_device: Option<String>,
     #[serde(default)]
     pub mixer: MixerConfig,
+    #[serde(default)]
+    pub apo: ApoConfig,
+    #[serde(default)]
+    pub dj: DjConfig,
 }
 
 /// Hot cue metadata prepared for Phase 3 (DJ Deck integration).
@@ -766,4 +770,371 @@ pub struct UpdateMasterParamsPayload {
     pub muted: Option<bool>,
     pub mono: Option<bool>,
     pub eq: Option<EqSettings>,
+}
+
+// -----------------------------------------------------------------------------
+// Phase 3 (Block B): Native Windows APO Direct Microphone Injection Models
+// -----------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ApoInjectionMode {
+    PassThrough,
+    #[default]
+    MixAdditive,
+    ReplaceWithBus,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ApoEndpointStatus {
+    Active,
+    WaitingAudio,
+    NotInstalled,
+    EnhancementsDisabled,
+    NeedsReapply,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ApoMicInfo {
+    pub endpoint_id: String,
+    pub name: String,
+    pub is_default: bool,
+    pub status: ApoEndpointStatus,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ApoConfig {
+    pub enabled: bool,
+    pub mode: ApoInjectionMode,
+    pub target_endpoint_id: Option<String>,
+    pub target_endpoint_name: Option<String>,
+}
+
+impl Default for ApoConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            mode: ApoInjectionMode::MixAdditive,
+            target_endpoint_id: None,
+            target_endpoint_name: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ApoStatusSnapshot {
+    pub dll_available: bool,
+    pub shared_mem_global: bool,
+    pub apo_flowing: bool,
+    pub mic_sample_rate: u32,
+    pub mic_channels: u32,
+    pub any_installed: bool,
+    pub config: ApoConfig,
+    pub microphones: Vec<ApoMicInfo>,
+}
+
+// -----------------------------------------------------------------------------
+// Phase 3 (Block A): Live Battle DJ Dual-Deck, FX Rack, Keyboard & MIDI Models
+// -----------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "UPPERCASE")]
+pub enum DeckId {
+    A,
+    B,
+}
+
+impl DeckId {
+    pub fn index(self) -> usize {
+        match self {
+            DeckId::A => 0,
+            DeckId::B => 1,
+        }
+    }
+
+    pub fn opposite(self) -> DeckId {
+        match self {
+            DeckId::A => DeckId::B,
+            DeckId::B => DeckId::A,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum CrossfaderCurve {
+    #[default]
+    Smooth,
+    ScratchCut,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum VinylBrakeSpeed {
+    Short,
+    #[default]
+    Medium,
+    Long,
+}
+
+impl VinylBrakeSpeed {
+    pub fn duration_ms(self) -> f32 {
+        match self {
+            VinylBrakeSpeed::Short => 260.0,
+            VinylBrakeSpeed::Medium => 680.0,
+            VinylBrakeSpeed::Long => 1_450.0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum DjFxType {
+    #[default]
+    Echo,
+    Reverb,
+    Flanger,
+    Gater,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum DjFxTarget {
+    DeckA,
+    DeckB,
+    #[default]
+    Master,
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WaveformPeak {
+    pub peak: f32,
+    pub low: f32,
+    pub high: f32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DjDeckLoadedPayload {
+    pub deck: DeckId,
+    pub item_id: String,
+    pub name: String,
+    pub relative_path: String,
+    pub duration_ms: u64,
+    pub bpm: f32,
+    pub hot_cues: Vec<HotCue>,
+    pub peaks: Vec<WaveformPeak>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DjDeckTelemetry {
+    pub loaded: bool,
+    pub playing: bool,
+    pub position_ms: u64,
+    pub slip_position_ms: u64,
+    pub duration_ms: u64,
+    pub effective_bpm: f32,
+    pub base_bpm: f32,
+    pub pitch_percent: f32,
+    pub speed: f32,
+    pub platter_angle_rad: f32,
+    pub slip_enabled: bool,
+    pub slip_active: bool,
+    pub key_lock: bool,
+    pub cue_enabled: bool,
+    pub loop_active: bool,
+    pub loop_start_ms: u64,
+    pub loop_end_ms: u64,
+    pub loop_beats: f32,
+    pub roll_active: bool,
+    pub beat_cut_active: bool,
+    pub reverse_active: bool,
+    pub echo_out_active: bool,
+    pub peak_l: f32,
+    pub peak_r: f32,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DjTelemetryFrame {
+    pub deck_a: DjDeckTelemetry,
+    pub deck_b: DjDeckTelemetry,
+    pub crossfader: f32,
+    pub master_peak_l: f32,
+    pub master_peak_r: f32,
+    pub cue_peak_l: f32,
+    pub cue_peak_r: f32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DjKeyboardBindings {
+    pub deck_a_cues: [String; 4],
+    pub deck_b_cues: [String; 4],
+    pub deck_a_beat_cut: String,
+    pub deck_b_beat_cut: String,
+    pub deck_a_roll_8: String,
+    pub deck_a_roll_16: String,
+    pub deck_b_roll_8: String,
+    pub deck_b_roll_16: String,
+    pub deck_a_backspin: String,
+    pub deck_b_backspin: String,
+    pub deck_a_brake: String,
+    pub deck_b_brake: String,
+    pub deck_a_reverse: String,
+    pub deck_b_reverse: String,
+    pub crossfader_left: String,
+    pub crossfader_center: String,
+    pub crossfader_right: String,
+    pub mini_dock_keys: [String; 6],
+}
+
+impl Default for DjKeyboardBindings {
+    fn default() -> Self {
+        Self {
+            deck_a_cues: [
+                "Digit1".to_string(),
+                "Digit2".to_string(),
+                "Digit3".to_string(),
+                "Digit4".to_string(),
+            ],
+            deck_b_cues: [
+                "Digit5".to_string(),
+                "Digit6".to_string(),
+                "Digit7".to_string(),
+                "Digit8".to_string(),
+            ],
+            deck_a_beat_cut: "KeyQ".to_string(),
+            deck_b_beat_cut: "KeyP".to_string(),
+            deck_a_roll_8: "KeyW".to_string(),
+            deck_a_roll_16: "KeyE".to_string(),
+            deck_b_roll_8: "KeyI".to_string(),
+            deck_b_roll_16: "KeyO".to_string(),
+            deck_a_backspin: "KeyA".to_string(),
+            deck_b_backspin: "KeyL".to_string(),
+            deck_a_brake: "KeyS".to_string(),
+            deck_b_brake: "KeyK".to_string(),
+            deck_a_reverse: "KeyD".to_string(),
+            deck_b_reverse: "KeyJ".to_string(),
+            crossfader_left: "ArrowLeft".to_string(),
+            crossfader_center: "ArrowDown".to_string(),
+            crossfader_right: "ArrowRight".to_string(),
+            mini_dock_keys: [
+                "F1".to_string(),
+                "F2".to_string(),
+                "F3".to_string(),
+                "F4".to_string(),
+                "F5".to_string(),
+                "F6".to_string(),
+            ],
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MidiMapping {
+    pub id: String,
+    pub status_type: u8, // 0x90 = NoteOn, 0xB0 = CC
+    pub channel: u8,     // 0..15
+    pub control: u8,     // note or CC number (0..127)
+    pub action: String,  // e.g. "crossfader", "deckA.play", "deckA.eqLow", "deckA.cue.0"
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MidiDeviceInfo {
+    pub index: usize,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MidiLearnEvent {
+    pub status_type: u8,
+    pub channel: u8,
+    pub control: u8,
+    pub value: u8,
+    pub label: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DjConfig {
+    #[serde(default)]
+    pub crossfader_curve: CrossfaderCurve,
+    #[serde(default)]
+    pub eq_kill_momentary: bool,
+    #[serde(default)]
+    pub brake_speed: VinylBrakeSpeed,
+    #[serde(default)]
+    pub cue_device_id: Option<String>,
+    #[serde(default)]
+    pub cue_device_name: Option<String>,
+    #[serde(default = "default_cue_mix")]
+    pub cue_mix: f32,
+    #[serde(default = "default_cue_volume")]
+    pub cue_volume: f32,
+    #[serde(default)]
+    pub keyboard_mode_enabled: bool,
+    #[serde(default)]
+    pub keybindings: DjKeyboardBindings,
+    #[serde(default)]
+    pub mini_dock_ids: Vec<String>,
+    #[serde(default)]
+    pub midi_device_name: Option<String>,
+    #[serde(default)]
+    pub midi_mappings: Vec<MidiMapping>,
+}
+
+fn default_cue_mix() -> f32 {
+    0.0
+}
+
+fn default_cue_volume() -> f32 {
+    0.85
+}
+
+impl Default for DjConfig {
+    fn default() -> Self {
+        Self {
+            crossfader_curve: CrossfaderCurve::Smooth,
+            eq_kill_momentary: false,
+            brake_speed: VinylBrakeSpeed::Medium,
+            cue_device_id: None,
+            cue_device_name: None,
+            cue_mix: 0.0,
+            cue_volume: 0.85,
+            keyboard_mode_enabled: false,
+            keybindings: DjKeyboardBindings::default(),
+            mini_dock_ids: Vec::new(),
+            midi_device_name: None,
+            midi_mappings: Vec::new(),
+        }
+    }
+}
+
+impl DjConfig {
+    pub fn normalized(mut self) -> Self {
+        self.cue_mix = if self.cue_mix.is_finite() {
+            self.cue_mix.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        self.cue_volume = if self.cue_volume.is_finite() {
+            self.cue_volume.clamp(0.0, 1.5)
+        } else {
+            0.85
+        };
+        if self.mini_dock_ids.len() > 6 {
+            self.mini_dock_ids.truncate(6);
+        }
+        self
+    }
 }

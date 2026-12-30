@@ -18,6 +18,7 @@ interface MixerChannelStripProps {
   canRemove: boolean;
   isSelected: boolean;
   anySoloActive: boolean;
+  apoB1AutoExcluded?: boolean;
   onSelect: () => void;
   onUpdate: (payload: UpdateStripParamsPayload, persist: boolean) => void;
   onSelectHardwareDevice: (
@@ -48,6 +49,7 @@ export const MixerChannelStrip: React.FC<MixerChannelStripProps> = React.memo(
     canRemove,
     isSelected,
     anySoloActive,
+    apoB1AutoExcluded = false,
     onSelect,
     onUpdate,
     onSelectHardwareDevice,
@@ -331,7 +333,8 @@ export const MixerChannelStrip: React.FC<MixerChannelStripProps> = React.memo(
           </div>
           <div className="grid grid-cols-5 gap-0.5">
             {ROUTING_BUSES.map((bus) => {
-              const active = strip.routing[bus.key];
+              const excludedByApo = bus.key === "b1" && apoB1AutoExcluded;
+              const active = strip.routing[bus.key] && !excludedByApo;
               const activeStyle = bus.isVirtual
                 ? "bg-signal-amber/20 border-signal-amber text-signal-amber font-semibold"
                 : "bg-signal-blue/20 border-signal-blue text-signal-blue font-semibold";
@@ -340,15 +343,22 @@ export const MixerChannelStrip: React.FC<MixerChannelStripProps> = React.memo(
                   key={bus.key}
                   type="button"
                   aria-pressed={active}
+                  disabled={excludedByApo}
                   onClick={(e) => {
                     e.stopPropagation();
                     toggleBus(bus.key);
                   }}
-                  title={`Enviar ${strip.label} para barramento ${bus.label}`}
+                  title={
+                    excludedByApo
+                      ? "B1 desativado automaticamente neste microfone no Modo Soma (APO) para impedir voz duplicada / eco"
+                      : `Enviar ${strip.label} para barramento ${bus.label}`
+                  }
                   className={`h-5 rounded-[2px] border text-[8.5px] font-mono tabular-nums transition-colors duration-75 ${
-                    active
-                      ? activeStyle
-                      : "bg-well border-chassis-700 text-ink-muted hover:text-ink-secondary hover:border-chassis-600"
+                    excludedByApo
+                      ? "bg-well border-dashed border-signal-amber/40 text-ink-muted/50 line-through cursor-not-allowed"
+                      : active
+                        ? activeStyle
+                        : "bg-well border-chassis-700 text-ink-muted hover:text-ink-secondary hover:border-chassis-600"
                   }`}
                 >
                   {bus.label}
@@ -356,6 +366,11 @@ export const MixerChannelStrip: React.FC<MixerChannelStripProps> = React.memo(
               );
             })}
           </div>
+          {apoB1AutoExcluded && (
+            <p className="text-[7.5px] font-mono text-signal-amber/90 leading-tight truncate">
+              B1 auto-off (sem eco APO)
+            </p>
+          )}
         </div>
 
         {/* Fader + Scale + Stereo Canvas VU Meter */}

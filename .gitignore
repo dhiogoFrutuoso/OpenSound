@@ -7,9 +7,10 @@ dist/
 dist-ssr/
 *.local
 
-# Rust / Tauri build output
+# Rust / Tauri / APO CMake build output
 src-tauri/target/
 src-tauri/gen/
+src-apo/build/
 **/*.rs.bk
 
 # Downloaded runtime binaries & executables

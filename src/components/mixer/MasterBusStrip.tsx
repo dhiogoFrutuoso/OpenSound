@@ -1,7 +1,8 @@
 import React from "react";
-import { Cable, Shield, SlidersHorizontal, Speaker } from "lucide-react";
+import { Cable, Mic, Shield, SlidersHorizontal, Speaker } from "lucide-react";
 import { formatDb } from "../../lib/tauri";
 import type {
+  ApoStatusSnapshot,
   MasterBusConfig,
   MixerDeviceInfo,
   UpdateMasterParamsPayload,
@@ -12,9 +13,11 @@ import { VerticalVuMeter } from "../studio/VerticalVuMeter";
 interface MasterBusStripProps {
   master: MasterBusConfig;
   renderDevices: MixerDeviceInfo[];
+  apoStatus?: ApoStatusSnapshot | null;
   isSelected: boolean;
   onSelect: () => void;
   onSelectDevice: (deviceId: string | null) => void;
+  onOpenApoSettings?: () => void;
   onUpdate: (payload: UpdateMasterParamsPayload, persist: boolean) => void;
 }
 
@@ -22,11 +25,18 @@ export const MasterBusStrip: React.FC<MasterBusStripProps> = React.memo(
   ({
     master,
     renderDevices,
+    apoStatus,
     isSelected,
     onSelect,
     onSelectDevice,
+    onOpenApoSettings,
     onUpdate,
   }) => {
+    const isB1ApoDirect =
+      master.id === "B1" && master.deviceId === "apo-direct";
+    const apoTargetMic = apoStatus?.microphones.find(
+      (m) => m.endpointId === apoStatus.config.targetEndpointId
+    );
     const accentColor = master.isVirtual ? "#F59E0B" : "#38BDF8";
     const eqModified =
       master.eq.enabled &&
@@ -96,6 +106,14 @@ export const MasterBusStrip: React.FC<MasterBusStripProps> = React.memo(
                 -- Desconectado --
               </option>
             )}
+            {master.id === "B1" && (
+              <option
+                value="apo-direct"
+                className="bg-chassis-900 text-signal-amber font-semibold"
+              >
+                [APO] Injeção Direta no Microfone (Sem VB-CABLE)
+              </option>
+            )}
             {orderedDevices.map((dev) => (
               <option key={dev.id} value={dev.id} className="bg-chassis-900">
                 {dev.isVirtual ? "[CABO] " : ""}
@@ -103,6 +121,36 @@ export const MasterBusStrip: React.FC<MasterBusStripProps> = React.memo(
               </option>
             ))}
           </select>
+
+          {isB1ApoDirect && (
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                onOpenApoSettings?.();
+              }}
+              title="Configurar microfone alvo e modo de injeção direta APO"
+              className={`w-full px-1 py-0.5 rounded-[2px] border text-[8px] font-mono flex items-center justify-center gap-1 truncate ${
+                apoTargetMic?.status === "active"
+                  ? "bg-signal-green/15 border-signal-green/60 text-signal-green"
+                  : apoTargetMic?.status === "needsReapply" ||
+                      apoTargetMic?.status === "enhancementsDisabled"
+                    ? "bg-signal-red/15 border-signal-red/60 text-signal-red"
+                    : "bg-signal-amber/15 border-signal-amber/60 text-signal-amber"
+              }`}
+            >
+              <Mic className="w-2.5 h-2.5 shrink-0" />
+              <span className="truncate">
+                {apoTargetMic?.status === "active"
+                  ? "APO ATIVO"
+                  : apoTargetMic?.status === "waitingAudio"
+                    ? "AGUARDANDO"
+                    : apoTargetMic?.status === "needsReapply"
+                      ? "REAPLICAR"
+                      : "CONFIGURAR APO"}
+              </span>
+            </button>
+          )}
         </div>
 
         {/* Master EQ & Soft Limiter Indicator */}

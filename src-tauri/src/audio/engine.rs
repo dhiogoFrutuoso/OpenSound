@@ -10,17 +10,21 @@ use ringbuf::{HeapCons, HeapProd, HeapRb};
 use tauri::ipc::Channel;
 use tauri::{AppHandle, Emitter};
 
+use crate::audio::apo_bridge::{ApoBridgeTelemetry, ApoSharedBridge};
+use crate::audio::dj::{DjController, DjRtCommand};
 use crate::audio::dsp::{
     db_to_linear, ramp_frames, soft_limit, GainRamp, RAMP_DURATION_MS, TARGET_CHANNELS,
     TARGET_SAMPLE_RATE,
 };
+use crate::audio::midi::MidiManager;
 use crate::audio::mixer::MixerEngine;
 use crate::audio::wasapi;
 use crate::audio::{decode_file, DecodedAudio};
 use crate::error::{AppError, AppResult};
 use crate::models::{
-    AudioAppSession, AudioDeviceInfo, MasterBusConfig, MeterPayload, MixerBusId, MixerConfig,
-    MixerDevicesSnapshot, MixerMeterFrame, PreviewState, StripConfig, VoiceStateEvent,
+    ApoConfig, ApoInjectionMode, AudioAppSession, AudioDeviceInfo, DjConfig, MasterBusConfig,
+    MeterPayload, MixerBusId, MixerConfig, MixerDevicesSnapshot, MixerMeterFrame, PreviewState,
+    StripConfig, VoiceStateEvent,
 };
 
 /// Pre-allocated fixed polyphonic slots on the audio callback thread (zero heap growth).
@@ -530,14 +534,17 @@ impl VoiceRegistry {
     }
 }
 
-/// Unified lock-free audio engine uniting Phase 1 Voicepad polyphonic playback
-/// and Phase 2 real-time WASAPI Multi-App Mixing Matrix.
+/// Unified lock-free audio engine uniting Phase 1 Voicepad, Phase 2 Multi-App Mixer,
+/// Phase 3 Dual-Deck Battle DJ + MIDI, and Windows APO Direct Microphone Injection.
 pub struct AudioEngine {
     atomics: Arc<SharedAtomics>,
     cmd_prod: Mutex<HeapProd<AudioCommand>>,
     registry: Arc<Mutex<VoiceRegistry>>,
     ram_cache: Arc<RwLock<HashMap<String, Arc<DecodedAudio>>>>,
     mixer: MixerEngine,
+    dj: Arc<DjController>,
+    apo_bridge: Option<ApoSharedBridge>,
+    midi: MidiManager,
     next_token: AtomicU64,
 }
 
@@ -546,6 +553,8 @@ impl AudioEngine {
         initial_volume: f32,
         initial_device: Option<String>,
         initial_mixer: &MixerConfig,
+        initial_apo: &ApoConfig,
+        initial_dj: &DjConfig,
         app: AppHandle,
     ) -> AppResult<Self> {
         let atomics = Arc::new(SharedAtomics::new(initial_volume));
@@ -559,12 +568,43 @@ impl AudioEngine {
         let voicepad_source =
             VoicepadRealtimeSource::new(c_cons, r_prod, l_prod, Arc::clone(&atomics));
 
-        // Boot unified Phase 2 48 kHz Mixer Engine driving Voicepad + WASAPI Capture/Loopback/Render
+        // Phase 3 Block A: Dual-Deck Battle DJ lock-free engine
+        let (dj, dj_source, dj_reclaim_cons) = DjController::create(initial_dj);
+
+        // Phase 3 Block B: Native Windows APO Shared Memory bridge (best-effort)
+        let apo_bridge = ApoSharedBridge::start().ok();
+        if let Some(ref bridge) = apo_bridge {
+            let mode = if initial_apo.enabled {
+                initial_apo.mode
+            } else {
+                ApoInjectionMode::PassThrough
+            };
+            bridge.set_mode(mode);
+        }
+        let apo_sink = apo_bridge.as_ref().map(ApoSharedBridge::realtime_sink);
+
+        // Boot unified 48 kHz Mixer Engine driving Voicepad + DJ + WASAPI + APO Direct Mic
         let mixer = MixerEngine::start(
             initial_mixer,
+            initial_apo,
+            initial_dj,
             initial_device.as_deref(),
             voicepad_source,
+            dj_source,
+            Arc::clone(&dj),
+            dj_reclaim_cons,
+            apo_sink,
         )?;
+
+        // Phase 3 USB MIDI controller manager
+        let midi = MidiManager::new(
+            Arc::clone(&dj),
+            initial_dj.midi_mappings.clone(),
+            app.clone(),
+        );
+        if let Some(ref saved_midi) = initial_dj.midi_device_name {
+            let _ = midi.connect_by_name(Some(saved_midi.as_str()));
+        }
 
         // Background reclamation & push-telemetry thread for Phase 1 Voicepad UI (~30 Hz active, 0 Hz idle)
         let atomics_for_tel = Arc::clone(&atomics);
@@ -631,6 +671,9 @@ impl AudioEngine {
             registry,
             ram_cache,
             mixer,
+            dj,
+            apo_bridge,
+            midi,
             next_token: AtomicU64::new(1),
         })
     }
@@ -941,6 +984,7 @@ impl AudioEngine {
 
     pub fn stop_all(&self) {
         let _ = self.push_command(AudioCommand::StopAll);
+        let _ = self.dj.send(DjRtCommand::StopAll);
     }
 
     pub fn get_voice_state(&self) -> VoiceStateEvent {
@@ -948,5 +992,48 @@ impl AudioEngine {
             .lock()
             .map(|reg| reg.snapshot(&self.atomics))
             .unwrap_or_default()
+    }
+
+    // -------------------------------------------------------------------------
+    // Phase 3: DJ Dual-Deck, Isolated CUE, MIDI & Windows APO Accessors
+    // -------------------------------------------------------------------------
+
+    pub fn dj(&self) -> &Arc<DjController> {
+        &self.dj
+    }
+
+    pub fn midi(&self) -> &MidiManager {
+        &self.midi
+    }
+
+    pub fn set_dj_cue_device(
+        &self,
+        device_id: Option<String>,
+    ) -> AppResult<Option<(String, String)>> {
+        self.mixer.set_cue_output_device(device_id)
+    }
+
+    pub fn set_apo_mode(&self, mode: ApoInjectionMode) {
+        if let Some(ref bridge) = self.apo_bridge {
+            bridge.set_mode(mode);
+        }
+    }
+
+    pub fn apo_telemetry(&self) -> ApoBridgeTelemetry {
+        self.apo_bridge
+            .as_ref()
+            .map(ApoSharedBridge::telemetry)
+            .unwrap_or_default()
+    }
+
+    pub fn sync_apo_routing(&self, mixer_cfg: &MixerConfig, apo_cfg: &ApoConfig) {
+        self.mixer.sync_apo_routing(mixer_cfg, apo_cfg);
+        if let Some(ref bridge) = self.apo_bridge {
+            bridge.set_mode(if apo_cfg.enabled {
+                apo_cfg.mode
+            } else {
+                ApoInjectionMode::PassThrough
+            });
+        }
     }
 }

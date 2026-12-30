@@ -1,12 +1,19 @@
 import { create } from "zustand";
 import { tauriApi } from "../lib/tauri";
 import type {
+  ApoInjectionMode,
+  ApoStatusSnapshot,
   AppConfig,
   AppTab,
   AudioAppSession,
   AudioDeviceInfo,
   BinaryProgressEvent,
   BinaryStatus,
+  DeckId,
+  DjConfig,
+  DjDeckLoadedPayload,
+  MidiDeviceInfo,
+  MidiMapping,
   MixerBusId,
   MixerConfig,
   MixerDevicesSnapshot,
@@ -39,6 +46,16 @@ interface AppStoreState {
   mixerDevices: MixerDevicesSnapshot | null;
   audioSessions: AudioAppSession[];
   refreshingMixer: boolean;
+
+  // Phase 3 Block B: Native Windows APO state
+  apoStatus: ApoStatusSnapshot | null;
+  apoBusy: boolean;
+
+  // Phase 3 Block A: Battle DJ Decks, Config & MIDI state
+  djConfig: DjConfig | null;
+  djDecks: Record<DeckId, DjDeckLoadedPayload | null>;
+  djLoadingDeck: Record<DeckId, boolean>;
+  midiDevices: MidiDeviceInfo[];
 
   setActiveTab: (tab: AppTab) => void;
   setDownloadModalOpen: (open: boolean) => void;
@@ -96,6 +113,30 @@ interface AppStoreState {
   ) => void;
   clearAllSolo: () => void;
   openVbCablePage: () => Promise<void>;
+
+  // Phase 3 Block B: APO actions
+  refreshApoStatus: () => Promise<void>;
+  installApoMicrophone: (
+    endpointId: string,
+    friendlyName: string,
+    mode: ApoInjectionMode
+  ) => Promise<void>;
+  uninstallApoMicrophone: (endpointId: string) => Promise<void>;
+  setApoMode: (mode: ApoInjectionMode, enabled: boolean) => Promise<void>;
+
+  // Phase 3 Block A: DJ & MIDI actions
+  loadTrackToDeck: (
+    deck: DeckId,
+    itemId: string,
+    switchToDjTab?: boolean
+  ) => Promise<void>;
+  unloadDeck: (deck: DeckId) => Promise<void>;
+  updateDjConfig: (next: DjConfig) => Promise<void>;
+  setDjCueOutput: (deviceId: string | null) => Promise<void>;
+  refreshMidiDevices: () => Promise<void>;
+  connectMidiDevice: (deviceName: string | null) => Promise<void>;
+  saveMidiMappings: (mappings: MidiMapping[]) => Promise<void>;
+  syncDeckHotCuesFromLibrary: (items: SoundItem[]) => void;
 }
 
 const emptyVoiceState: VoiceStateEvent = {
@@ -128,6 +169,12 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   mixerDevices: null,
   audioSessions: [],
   refreshingMixer: false,
+  apoStatus: null,
+  apoBusy: false,
+  djConfig: null,
+  djDecks: { A: null, B: null },
+  djLoadingDeck: { A: false, B: false },
+  midiDevices: [],
 
   setActiveTab: (tab) => set({ activeTab: tab }),
   setDownloadModalOpen: (open) => {
@@ -136,7 +183,10 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       void get().checkBinaries();
     }
   },
-  setItemsFromEvent: (items) => set({ items }),
+  setItemsFromEvent: (items) => {
+    set({ items });
+    get().syncDeckHotCuesFromLibrary(items);
+  },
   setVoiceStateFromEvent: (voiceState) => set({ voiceState }),
 
   pushToast: (kind, text) => {
@@ -165,6 +215,8 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
         binaryStatus,
         mixerDevices,
         audioSessions,
+        apoStatus,
+        midiDevices,
       ] = await Promise.all([
         tauriApi.getConfig(),
         tauriApi.getLibrary(),
@@ -174,12 +226,17 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
         tauriApi.checkBinaries(),
         tauriApi.listMixerDevices().catch(() => null),
         tauriApi.listAudioSessions().catch(() => [] as AudioAppSession[]),
+        tauriApi.getApoStatus().catch(() => null),
+        tauriApi.listMidiDevices().catch(() => [] as MidiDeviceInfo[]),
       ]);
 
       set({
         initialized: true,
         config,
         mixer: config.mixer,
+        djConfig: config.dj,
+        apoStatus,
+        midiDevices,
         mixerDevices,
         audioSessions,
         items,
@@ -647,5 +704,271 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
         `Erro ao abrir página do VB-CABLE: ${String(err)}`
       );
     }
+  },
+
+  // ---------------------------------------------------------------------------
+  // Phase 3 Block B: Native Windows APO Direct Mic Injection Actions
+  // ---------------------------------------------------------------------------
+
+  refreshApoStatus: async () => {
+    try {
+      const apoStatus = await tauriApi.getApoStatus();
+      set((state) => ({
+        apoStatus,
+        config: state.config
+          ? { ...state.config, apo: apoStatus.config }
+          : state.config,
+      }));
+    } catch (err) {
+      get().pushToast(
+        "error",
+        `Erro ao consultar status do APO no microfone: ${String(err)}`
+      );
+    }
+  },
+
+  installApoMicrophone: async (endpointId, friendlyName, mode) => {
+    set({ apoBusy: true });
+    try {
+      const apoStatus = await tauriApi.installApoMicrophone(
+        endpointId,
+        friendlyName,
+        mode
+      );
+      const mixer = await tauriApi.getMixerState();
+      set((state) => ({
+        apoStatus,
+        apoBusy: false,
+        mixer,
+        config: state.config
+          ? { ...state.config, apo: apoStatus.config, mixer }
+          : state.config,
+      }));
+      get().pushToast(
+        "success",
+        `Injeção Direta APO ativada em "${friendlyName}". Sem necessidade de VB-CABLE!`
+      );
+    } catch (err) {
+      set({ apoBusy: false });
+      get().pushToast("error", `Falha ao ativar APO: ${String(err)}`);
+    }
+  },
+
+  uninstallApoMicrophone: async (endpointId) => {
+    set({ apoBusy: true });
+    try {
+      const apoStatus = await tauriApi.uninstallApoMicrophone(endpointId);
+      const mixer = await tauriApi.getMixerState();
+      set((state) => ({
+        apoStatus,
+        apoBusy: false,
+        mixer,
+        config: state.config
+          ? { ...state.config, apo: apoStatus.config, mixer }
+          : state.config,
+      }));
+      get().pushToast(
+        "success",
+        "Microfone restaurado para o estado original do Windows."
+      );
+    } catch (err) {
+      set({ apoBusy: false });
+      get().pushToast(
+        "error",
+        `Falha ao desativar/restaurar APO: ${String(err)}`
+      );
+    }
+  },
+
+  setApoMode: async (mode, enabled) => {
+    try {
+      const apoStatus = await tauriApi.setApoMode(mode, enabled);
+      set((state) => ({
+        apoStatus,
+        config: state.config
+          ? { ...state.config, apo: apoStatus.config }
+          : state.config,
+      }));
+    } catch (err) {
+      get().pushToast(
+        "error",
+        `Erro ao alterar modo de injeção APO: ${String(err)}`
+      );
+    }
+  },
+
+  // ---------------------------------------------------------------------------
+  // Phase 3 Block A: Battle DJ Dual-Deck & MIDI Actions
+  // ---------------------------------------------------------------------------
+
+  loadTrackToDeck: async (deck, itemId, switchToDjTab = false) => {
+    set((state) => ({
+      djLoadingDeck: { ...state.djLoadingDeck, [deck]: true },
+    }));
+    try {
+      const payload = await tauriApi.djLoadTrack(deck, itemId);
+      set((state) => ({
+        djDecks: { ...state.djDecks, [deck]: payload },
+        djLoadingDeck: { ...state.djLoadingDeck, [deck]: false },
+        activeTab: switchToDjTab ? "dj" : state.activeTab,
+      }));
+      get().pushToast(
+        "success",
+        `Deck ${deck}: "${payload.name}" (${payload.bpm.toFixed(1)} BPM)`
+      );
+    } catch (err) {
+      set((state) => ({
+        djLoadingDeck: { ...state.djLoadingDeck, [deck]: false },
+      }));
+      get().pushToast(
+        "error",
+        `Erro ao carregar beat no Deck ${deck}: ${String(err)}`
+      );
+    }
+  },
+
+  unloadDeck: async (deck) => {
+    try {
+      await tauriApi.djUnloadTrack(deck);
+      set((state) => ({
+        djDecks: { ...state.djDecks, [deck]: null },
+      }));
+    } catch (err) {
+      get().pushToast("error", `Erro ao ejetar Deck ${deck}: ${String(err)}`);
+    }
+  },
+
+  updateDjConfig: async (next) => {
+    set((state) => ({
+      djConfig: next,
+      config: state.config ? { ...state.config, dj: next } : state.config,
+    }));
+    try {
+      const saved = await tauriApi.updateDjConfig(next);
+      set((state) => ({
+        djConfig: saved,
+        config: state.config ? { ...state.config, dj: saved } : state.config,
+      }));
+    } catch (err) {
+      get().pushToast(
+        "error",
+        `Erro ao salvar configurações do Painel DJ: ${String(err)}`
+      );
+    }
+  },
+
+  setDjCueOutput: async (deviceId) => {
+    try {
+      const djConfig = await tauriApi.djSetCueOutput(deviceId);
+      set((state) => ({
+        djConfig,
+        config: state.config ? { ...state.config, dj: djConfig } : state.config,
+      }));
+      get().pushToast(
+        "success",
+        djConfig.cueDeviceName
+          ? `Pré-escuta CUE isolada em: ${djConfig.cueDeviceName}`
+          : "Pré-escuta CUE roteada exclusivamente para A1 (isolada de B1/B2)."
+      );
+    } catch (err) {
+      get().pushToast(
+        "error",
+        `Erro ao configurar saída de fone CUE: ${String(err)}`
+      );
+    }
+  },
+
+  refreshMidiDevices: async () => {
+    try {
+      const midiDevices = await tauriApi.listMidiDevices();
+      set({ midiDevices });
+    } catch (err) {
+      get().pushToast(
+        "error",
+        `Erro ao listar controladoras MIDI: ${String(err)}`
+      );
+    }
+  },
+
+  connectMidiDevice: async (deviceName) => {
+    try {
+      const connected = await tauriApi.connectMidiDevice(deviceName);
+      set((state) => {
+        const nextDj = state.djConfig
+          ? { ...state.djConfig, midiDeviceName: connected }
+          : state.djConfig;
+        return {
+          djConfig: nextDj,
+          config:
+            state.config && nextDj
+              ? { ...state.config, dj: nextDj }
+              : state.config,
+        };
+      });
+      get().pushToast(
+        "success",
+        connected
+          ? `Controladora MIDI conectada: ${connected}`
+          : "Controladora MIDI desconectada."
+      );
+    } catch (err) {
+      get().pushToast(
+        "error",
+        `Erro ao conectar controladora MIDI: ${String(err)}`
+      );
+    }
+  },
+
+  saveMidiMappings: async (mappings) => {
+    try {
+      const saved = await tauriApi.saveMidiMappings(mappings);
+      set((state) => {
+        const nextDj = state.djConfig
+          ? { ...state.djConfig, midiMappings: saved }
+          : state.djConfig;
+        return {
+          djConfig: nextDj,
+          config:
+            state.config && nextDj
+              ? { ...state.config, dj: nextDj }
+              : state.config,
+        };
+      });
+    } catch (err) {
+      get().pushToast(
+        "error",
+        `Erro ao salvar mapeamento MIDI: ${String(err)}`
+      );
+    }
+  },
+
+  syncDeckHotCuesFromLibrary: (items) => {
+    set((state) => {
+      const nextA = state.djDecks.A
+        ? (() => {
+            const match = items.find((i) => i.id === state.djDecks.A?.itemId);
+            return match
+              ? {
+                  ...state.djDecks.A,
+                  hotCues: match.hotCues,
+                  bpm: match.bpm ?? state.djDecks.A.bpm,
+                }
+              : state.djDecks.A;
+          })()
+        : null;
+      const nextB = state.djDecks.B
+        ? (() => {
+            const match = items.find((i) => i.id === state.djDecks.B?.itemId);
+            return match
+              ? {
+                  ...state.djDecks.B,
+                  hotCues: match.hotCues,
+                  bpm: match.bpm ?? state.djDecks.B.bpm,
+                }
+              : state.djDecks.B;
+          })()
+        : null;
+      return { djDecks: { A: nextA, B: nextB } };
+    });
   },
 }));

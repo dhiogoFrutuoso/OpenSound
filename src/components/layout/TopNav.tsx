@@ -19,7 +19,7 @@ interface NavTabItem {
 const NAV_TABS: NavTabItem[] = [
   { id: "mixador", label: "Mixador", icon: Sliders },
   { id: "voicepad", label: "Voicepad", icon: Grid2x2 },
-  { id: "dj", label: "Painel DJ", icon: Disc3, phaseTag: "F3" },
+  { id: "dj", label: "Painel DJ", icon: Disc3 },
   { id: "configuracoes", label: "Configurações", icon: Settings },
 ];
 
@@ -55,7 +55,7 @@ export const TopNav: React.FC = () => {
             OpenSound
           </span>
           <span className="text-[10px] font-mono tabular-nums text-ink-muted">
-            v0.2.1
+            v0.3.0
           </span>
         </div>
       </div>

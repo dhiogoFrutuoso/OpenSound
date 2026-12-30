@@ -51,11 +51,13 @@ pub fn run() {
             // 2. Reconcile %APPDATA%\OpenSound\library.json against disk
             let library = storage::reconcile_library(&library_dir).unwrap_or_default();
 
-            // 3. Boot lock-free 48kHz stereo f32 unified audio & mixer engine
+            // 3. Boot lock-free 48kHz stereo f32 unified audio, mixer, DJ & APO engine
             let audio = AudioEngine::new(
                 config.master_volume,
                 config.output_device.clone(),
                 &config.mixer,
+                &config.apo,
+                &config.dj,
                 handle.clone(),
             )?;
 
@@ -143,6 +145,46 @@ pub fn run() {
             commands::subscribe_mixer_meters,
             commands::unsubscribe_mixer_meters,
             commands::open_vb_cable_page,
+            // Phase 3 Block B: Native Windows APO Direct Mic Injection
+            commands::get_apo_status,
+            commands::install_apo_microphone,
+            commands::uninstall_apo_microphone,
+            commands::set_apo_mode,
+            // Phase 3 Block A: Live Battle DJ Dual-Deck, FX, CUE & MIDI
+            commands::get_dj_config,
+            commands::update_dj_config,
+            commands::dj_load_track,
+            commands::dj_unload_track,
+            commands::dj_set_playing,
+            commands::dj_seek,
+            commands::dj_set_hot_cue,
+            commands::dj_clear_hot_cue,
+            commands::dj_jump_hot_cue,
+            commands::dj_set_bpm,
+            commands::dj_set_deck_params,
+            commands::dj_jog_touch,
+            commands::dj_jog_velocity,
+            commands::dj_jog_nudge,
+            commands::dj_trigger_backspin,
+            commands::dj_set_vinyl_brake,
+            commands::dj_set_reverse,
+            commands::dj_set_beat_cut,
+            commands::dj_set_beat_roll,
+            commands::dj_set_auto_loop,
+            commands::dj_scale_loop,
+            commands::dj_clear_loop,
+            commands::dj_sync_deck,
+            commands::dj_set_crossfader,
+            commands::dj_set_cue_output,
+            commands::dj_set_cue_mix,
+            commands::dj_set_fx,
+            commands::dj_trigger_echo_out,
+            commands::subscribe_dj_telemetry,
+            commands::unsubscribe_dj_telemetry,
+            commands::list_midi_devices,
+            commands::connect_midi_device,
+            commands::set_midi_learn,
+            commands::save_midi_mappings,
         ])
         .run(tauri::generate_context!());
 

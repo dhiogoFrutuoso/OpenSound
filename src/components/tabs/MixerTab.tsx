@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useState } from "react";
 import {
   AppWindow,
   CheckCircle2,
+  Mic,
   Plus,
   RefreshCw,
   Sliders,
@@ -24,9 +25,12 @@ export const MixerTab: React.FC = () => {
   const mixerDevices = useAppStore((s) => s.mixerDevices);
   const audioSessions = useAppStore((s) => s.audioSessions);
   const refreshingMixer = useAppStore((s) => s.refreshingMixer);
+  const apoStatus = useAppStore((s) => s.apoStatus);
 
   const refreshMixerHardware = useAppStore((s) => s.refreshMixerHardware);
   const refreshAudioSessions = useAppStore((s) => s.refreshAudioSessions);
+  const refreshApoStatus = useAppStore((s) => s.refreshApoStatus);
+  const setActiveTab = useAppStore((s) => s.setActiveTab);
   const setStripHardwareDevice = useAppStore((s) => s.setStripHardwareDevice);
   const setStripAppProcess = useAppStore((s) => s.setStripAppProcess);
   const updateStripParams = useAppStore((s) => s.updateStripParams);
@@ -46,6 +50,7 @@ export const MixerTab: React.FC = () => {
   useEffect(() => {
     void refreshMixerHardware(false);
     void refreshAudioSessions();
+    void refreshApoStatus();
 
     void tauriApi.subscribeMixerMeters((frame) => {
       ingestMixerMeterFrame(frame);
@@ -55,7 +60,7 @@ export const MixerTab: React.FC = () => {
       void tauriApi.unsubscribeMixerMeters();
       clearMixerMeters();
     };
-  }, [refreshMixerHardware, refreshAudioSessions]);
+  }, [refreshMixerHardware, refreshAudioSessions, refreshApoStatus]);
 
   const appStripCount = useMemo(
     () => mixer?.strips.filter((s) => s.kind === "app").length ?? 0,
@@ -81,7 +86,13 @@ export const MixerTab: React.FC = () => {
 
   const captureDevices = mixerDevices?.captureDevices ?? [];
   const renderDevices = mixerDevices?.renderDevices ?? [];
-  const virtualCableDetected = mixerDevices?.virtualCable.detected ?? true;
+  const virtualCableDetected = mixerDevices?.virtualCable.detected ?? false;
+  const apoActiveOrInstalled =
+    Boolean(apoStatus?.anyInstalled) || Boolean(apoStatus?.config.enabled);
+  const apoTargetEndpoint = apoStatus?.config.targetEndpointId ?? null;
+  const apoAdditiveMode =
+    Boolean(apoStatus?.config.enabled) &&
+    apoStatus?.config.mode === "mixAdditive";
 
   if (!mixer) {
     return (
@@ -104,14 +115,32 @@ export const MixerTab: React.FC = () => {
             {mixer.strips.length} ENTRADAS · {mixer.masters.length} MASTERS · 48.0 kHz
           </span>
 
-          {mixerDevices?.virtualCable.detected && (
-            <span
-              title={mixerDevices.virtualCable.detectedDevices.join(", ")}
-              className="hidden xl:flex items-center gap-1 text-[10px] font-mono px-1.5 py-0.5 rounded-[2px] bg-well border border-signal-green/40 text-signal-green"
+          {apoStatus?.config.enabled ? (
+            <button
+              type="button"
+              onClick={() => setActiveTab("configuracoes")}
+              title="Injeção Direta APO configurada no microfone físico"
+              className={`hidden xl:flex items-center gap-1 text-[10px] font-mono px-1.5 py-0.5 rounded-[2px] bg-well border ${
+                apoStatus.apoFlowing
+                  ? "border-signal-green/50 text-signal-green"
+                  : "border-signal-amber/50 text-signal-amber"
+              }`}
             >
-              <CheckCircle2 className="w-3 h-3" />
-              CABO VIRTUAL PRONTO
-            </span>
+              <Mic className="w-3 h-3" />
+              {apoStatus.apoFlowing
+                ? "APO ATIVO NO MICROFONE"
+                : "APO · AGUARDANDO ÁUDIO"}
+            </button>
+          ) : (
+            mixerDevices?.virtualCable.detected && (
+              <span
+                title={mixerDevices.virtualCable.detectedDevices.join(", ")}
+                className="hidden xl:flex items-center gap-1 text-[10px] font-mono px-1.5 py-0.5 rounded-[2px] bg-well border border-signal-green/40 text-signal-green"
+              >
+                <CheckCircle2 className="w-3 h-3" />
+                CABO VIRTUAL PRONTO
+              </span>
+            )
           )}
 
           {anySoloActive && (
@@ -162,12 +191,16 @@ export const MixerTab: React.FC = () => {
         </div>
       </div>
 
-      {/* Virtual Cable Assistant Banner (non-blocking, only when no virtual cable is found) */}
-      {mixerDevices !== null && !virtualCableDetected && (
+      {/* Virtual Output Assistant Banner (Direct Mic APO Recommended, VB-CABLE optional) */}
+      {mixerDevices !== null && !virtualCableDetected && !apoActiveOrInstalled && (
         <VirtualCableBanner
           refreshing={refreshingMixer}
+          onConfigureDirectApo={() => setActiveTab("configuracoes")}
           onOpenVbCable={() => void openVbCablePage()}
-          onRecheck={() => void refreshMixerHardware(true)}
+          onRecheck={() => {
+            void refreshMixerHardware(true);
+            void refreshApoStatus();
+          }}
         />
       )}
 
@@ -197,6 +230,13 @@ export const MixerTab: React.FC = () => {
                     selected.kind === "strip" && selected.id === strip.id
                   }
                   anySoloActive={anySoloActive}
+                  apoB1AutoExcluded={
+                    apoAdditiveMode &&
+                    strip.kind === "hardware" &&
+                    strip.deviceId !== null &&
+                    (strip.deviceId === "default" ||
+                      strip.deviceId === apoTargetEndpoint)
+                  }
                   onSelect={() => setSelected({ kind: "strip", id: strip.id })}
                   onUpdate={updateStripParams}
                   onSelectHardwareDevice={(devId, devName) =>
@@ -233,13 +273,17 @@ export const MixerTab: React.FC = () => {
                 key={master.id}
                 master={master}
                 renderDevices={renderDevices}
+                apoStatus={apoStatus}
                 isSelected={
                   selected.kind === "master" && selected.id === master.id
                 }
                 onSelect={() => setSelected({ kind: "master", id: master.id })}
-                onSelectDevice={(devId) =>
-                  void setMasterBusDevice(master.id, devId)
-                }
+                onSelectDevice={(devId) => {
+                  void setMasterBusDevice(master.id, devId).then(() => {
+                    if (master.id === "B1") void refreshApoStatus();
+                  });
+                }}
+                onOpenApoSettings={() => setActiveTab("configuracoes")}
                 onUpdate={updateMasterParams}
               />
             ))}
