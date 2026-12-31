@@ -157,6 +157,62 @@ pub fn analyze_track_peaks_and_bpm(samples: &[f32], sample_rate: u32) -> (Vec<Wa
     (peaks, bpm)
 }
 
+/// Normalizes a raw detected BPM into the standard musical beat octave range (`75.0..=155.0 BPM`).
+/// - Values above `160.0` are repeatedly halved (`bpm / 2.0`) until `<= 155.0` (e.g. `210.0 -> 105.0`).
+/// - Values below `72.0` are repeatedly doubled (`bpm * 2.0`) until `>= 75.0` (e.g. `58.6 -> 117.2`).
+/// - Result is rounded to `0.1 BPM` precision.
+pub fn normalize_bpm_octave(raw_bpm: f32) -> f32 {
+    if !raw_bpm.is_finite() || raw_bpm <= 0.0 {
+        return 120.0;
+    }
+    let mut bpm = raw_bpm;
+    if bpm > 160.0 {
+        let mut guard = 0;
+        while bpm > 155.0 && guard < 8 {
+            bpm *= 0.5;
+            guard += 1;
+        }
+    } else if bpm < 72.0 {
+        let mut guard = 0;
+        while bpm < 75.0 && guard < 8 {
+            bpm *= 2.0;
+            guard += 1;
+        }
+    }
+    (bpm.clamp(35.0, 300.0) * 10.0).round() / 10.0
+}
+
+/// Computes the pitch adjustment (`-50.0..=+50.0%`) required to sync `my_base_bpm`
+/// to `master_effective_bpm`, automatically selecting the closest musical octave multiple
+/// (`0.25x`, `0.5x`, `1.0x`, `2.0x`, `4.0x`) so half-time/double-time tracks stay near unity
+/// instead of stretching toward `-50%` or `+50%`.
+pub fn compute_smart_sync_pitch_percent(my_base_bpm: f32, master_effective_bpm: f32) -> f32 {
+    if !my_base_bpm.is_finite()
+        || !master_effective_bpm.is_finite()
+        || my_base_bpm <= 1.0
+        || master_effective_bpm <= 1.0
+    {
+        return 0.0;
+    }
+
+    let mut best_ratio = master_effective_bpm / my_base_bpm;
+    let mut best_dist = best_ratio.ln().abs();
+
+    for mult in [0.25_f32, 0.5, 1.0, 2.0, 4.0] {
+        let ratio = (master_effective_bpm * mult) / my_base_bpm;
+        if ratio > 0.0 {
+            let dist = ratio.ln().abs();
+            if dist < best_dist {
+                best_dist = dist;
+                best_ratio = ratio;
+            }
+        }
+    }
+
+    let clamped_ratio = best_ratio.clamp(0.5, 1.5);
+    ((clamped_ratio - 1.0) * 100.0).clamp(-50.0, 50.0)
+}
+
 pub fn estimate_bpm_autocorr(samples: &[f32], sample_rate: u32) -> f32 {
     let total_frames = samples.len() / TARGET_CHANNELS;
     let hop = ((sample_rate as usize) / 100).max(1); // 10 ms hop -> 100 Hz onset envelope
@@ -200,8 +256,8 @@ pub fn estimate_bpm_autocorr(samples: &[f32], sample_rate: u32) -> f32 {
     }
 
     let env_rate = (sample_rate as f32) / (hop as f32); // ~100.0 Hz
-    let min_lag = ((60.0 / 185.0) * env_rate).round() as usize;
-    let max_lag = ((60.0 / 65.0) * env_rate).round() as usize;
+    let min_lag = ((60.0 / 220.0) * env_rate).round().max(1.0) as usize;
+    let max_lag = ((60.0 / 50.0) * env_rate).round() as usize;
 
     let mut best_lag = min_lag;
     let mut best_score = 0.0_f32;
@@ -225,10 +281,10 @@ pub fn estimate_bpm_autocorr(samples: &[f32], sample_rate: u32) -> f32 {
             score += 0.35 * (sum2 / (n2 as f32));
         }
 
-        // Mild Gaussian tempo prior centered at 105 BPM (covers 80-150 BPM battle beats cleanly)
+        // Mild Gaussian tempo prior centered at 112 BPM (favors 75..155 BPM standard beat range)
         let bpm_cand = (60.0 * env_rate) / (lag as f32);
-        let prior = (-0.5 * ((bpm_cand - 108.0) / 42.0).powi(2)).exp();
-        let weighted = score * (0.75 + 0.25 * prior);
+        let prior = (-0.5 * ((bpm_cand - 112.0) / 40.0).powi(2)).exp();
+        let weighted = score * (0.72 + 0.28 * prior);
 
         if weighted > best_score {
             best_score = weighted;
@@ -241,8 +297,7 @@ pub fn estimate_bpm_autocorr(samples: &[f32], sample_rate: u32) -> f32 {
     }
 
     let raw_bpm = (60.0 * env_rate) / (best_lag as f32);
-    // Round to 0.1 BPM precision
-    (raw_bpm.clamp(65.0, 185.0) * 10.0).round() / 10.0
+    normalize_bpm_octave(raw_bpm)
 }
 
 // =============================================================================
@@ -882,7 +937,7 @@ impl DjFxRack {
         };
         self.wet_ramp.set_target(target_wet, self.ramp_len);
 
-        let safe_bpm = bpm.clamp(60.0, 200.0);
+        let safe_bpm = bpm.clamp(40.0, 260.0);
         let beat_frames = ((TARGET_SAMPLE_RATE as f32) * 60.0 / safe_bpm)
             .clamp(4_800.0, (ECHO_MAX_FRAMES - 64) as f32);
         let div = beat_division.clamp(0.125, 4.0);
@@ -1009,7 +1064,7 @@ impl DjFxRack {
     /// Directly feeds a deck's stereo sample into the Echo delay line for smooth Echo Out tails.
     #[inline]
     pub fn prime_echo_from_block(&mut self, block: &[f32], bpm: f32, beat_division: f32) {
-        let safe_bpm = bpm.clamp(60.0, 200.0);
+        let safe_bpm = bpm.clamp(40.0, 260.0);
         let beat_frames = ((TARGET_SAMPLE_RATE as f32) * 60.0 / safe_bpm)
             .clamp(4_800.0, (ECHO_MAX_FRAMES - 64) as f32);
         let delay_frames = ((beat_frames * beat_division.clamp(0.125, 4.0)).round() as usize)
@@ -1083,6 +1138,43 @@ mod tests {
         assert!(
             (bpm - 120.0).abs() < 2.5,
             "Expected ~120 BPM, got {bpm}"
+        );
+    }
+
+    #[test]
+    fn bpm_octave_normalization_folds_double_and_half_time_into_standard_range() {
+        assert!((normalize_bpm_octave(210.0) - 105.0).abs() < 0.05);
+        assert!((normalize_bpm_octave(58.6) - 117.2).abs() < 0.05);
+        assert!((normalize_bpm_octave(320.0) - 80.0).abs() < 0.05);
+        assert!((normalize_bpm_octave(36.0) - 144.0).abs() < 0.05);
+        assert!((normalize_bpm_octave(120.0) - 120.0).abs() < 0.05);
+        assert!((normalize_bpm_octave(155.0) - 155.0).abs() < 0.05);
+        assert!((normalize_bpm_octave(75.0) - 75.0).abs() < 0.05);
+        assert!((normalize_bpm_octave(0.0) - 120.0).abs() < 0.05);
+        assert!((normalize_bpm_octave(f32::NAN) - 120.0).abs() < 0.05);
+    }
+
+    #[test]
+    fn smart_sync_selects_closest_musical_octave_multiple() {
+        // 210 BPM synced to 103.4 BPM -> matches 206.8 BPM (-1.52%), NOT -50%
+        let pitch_double = compute_smart_sync_pitch_percent(210.0, 103.4);
+        assert!(
+            (pitch_double - (-1.5238)).abs() < 0.1,
+            "Expected ~-1.52% pitch for 210 vs 103.4, got {pitch_double}"
+        );
+
+        // 58.6 BPM synced to 120.0 BPM -> matches 60.0 BPM (+2.39%), NOT +50%
+        let pitch_half = compute_smart_sync_pitch_percent(58.6, 120.0);
+        assert!(
+            (pitch_half - 2.389).abs() < 0.1,
+            "Expected ~+2.39% pitch for 58.6 vs 120.0, got {pitch_half}"
+        );
+
+        // Same-octave tracks sync directly (100.0 -> 105.0 = +5.0%)
+        let pitch_same = compute_smart_sync_pitch_percent(100.0, 105.0);
+        assert!(
+            (pitch_same - 5.0).abs() < 0.05,
+            "Expected +5.0% pitch for 100 vs 105, got {pitch_same}"
         );
     }
 }

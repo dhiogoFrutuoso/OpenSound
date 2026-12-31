@@ -156,11 +156,11 @@ export const DjBottomDock: React.FC<DjBottomDockProps> = React.memo(
         )}
 
         {/* Fixed Bottom Bar: 6 Battle Mini-Dock SFX Pads + Crate Drawer Toggle */}
-        <div className="px-3 py-1.5 flex items-center gap-2.5">
+        <div className="px-2.5 py-1 flex items-center gap-2">
           <button
             type="button"
             onClick={() => setCrateOpen((v) => !v)}
-            className="h-9 px-2.5 rounded-[3px] bg-chassis-800 hover:bg-chassis-700 border border-chassis-600 flex items-center gap-1.5 text-[10.5px] font-mono font-semibold text-ink-primary shrink-0"
+            className="h-8 px-2 rounded-[3px] bg-chassis-800 hover:bg-chassis-700 border border-chassis-600 flex items-center gap-1.5 text-[10px] font-mono font-semibold text-ink-primary shrink-0"
           >
             <Music2 className="w-3.5 h-3.5 text-signal-blue" />
             <span>BEATS ({songs.length})</span>
@@ -171,14 +171,14 @@ export const DjBottomDock: React.FC<DjBottomDockProps> = React.memo(
             )}
           </button>
 
-          <div className="h-6 w-px bg-chassis-700 shrink-0" />
+          <div className="h-5 w-px bg-chassis-700 shrink-0" />
 
-          <div className="flex items-center gap-1 text-[9.5px] font-mono uppercase text-ink-muted shrink-0">
+          <div className="flex items-center gap-1 text-[9px] font-mono uppercase text-ink-muted shrink-0">
             <Zap className="w-3 h-3 text-signal-amber" />
             <span className="hidden xl:inline">MINI-DOCK</span>
           </div>
 
-          <div className="flex-1 grid grid-cols-6 gap-1.5 min-w-0">
+          <div className="flex-1 grid grid-cols-6 gap-1 min-w-0">
             {resolvedSlots.map((pad, idx) => {
               const isPlaying = pad ? activeSet.has(pad.id) : false;
               const picking = assigningSlot === idx;
@@ -192,7 +192,7 @@ export const DjBottomDock: React.FC<DjBottomDockProps> = React.memo(
                     onBlur={() => setAssigningSlot(null)}
                     onChange={(e) => assignEffectToSlot(idx, e.target.value)}
                     aria-label={`Fixar efeito no Mini-Dock ${idx + 1}`}
-                    className="h-9 px-1.5 rounded-[3px] bg-well border border-signal-amber text-[10px] text-ink-primary focus:outline-none"
+                    className="h-8 px-1.5 rounded-[3px] bg-well border border-signal-amber text-[10px] text-ink-primary focus:outline-none"
                   >
                     <option value="" className="bg-chassis-900">
                       -- Vazio --
@@ -236,7 +236,7 @@ export const DjBottomDock: React.FC<DjBottomDockProps> = React.memo(
                       ? `${pad.name} (Clique esq: disparar · Clique dir: trocar efeito)`
                       : "Clique para fixar um efeito de /efeitos neste pad"
                   }
-                  className={`relative h-9 px-2 rounded-[3px] border flex items-center justify-between gap-1 cursor-pointer select-none overflow-hidden transition-colors duration-75 ${
+                  className={`relative h-8 px-2 rounded-[3px] border flex items-center justify-between gap-1 cursor-pointer select-none overflow-hidden transition-colors duration-75 ${
                     pad
                       ? isPlaying
                         ? "bg-chassis-800"

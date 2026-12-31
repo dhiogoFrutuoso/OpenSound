@@ -38,7 +38,7 @@ export const DjWaveformCanvas: React.FC<DjWaveformCanvasProps> = React.memo(
           const dpr = Math.min(window.devicePixelRatio || 1, 2);
           const rect = canvas.getBoundingClientRect();
           const w = Math.max(120, Math.floor(rect.width));
-          const h = Math.max(48, Math.floor(rect.height));
+          const h = Math.max(36, Math.floor(rect.height));
 
           if (
             canvas.width !== Math.floor(w * dpr) ||
@@ -236,7 +236,8 @@ export const DjWaveformCanvas: React.FC<DjWaveformCanvasProps> = React.memo(
         onPointerCancel={() => {
           draggingRef.current = false;
         }}
-        className="w-full h-[64px] rounded-[3px] border border-chassis-700 cursor-crosshair block touch-none select-none"
+        style={{ height: "clamp(42px, 6.5vh, 58px)" }}
+        className="w-full shrink-0 rounded-[3px] border border-chassis-700 cursor-crosshair block touch-none select-none"
       />
     );
   }

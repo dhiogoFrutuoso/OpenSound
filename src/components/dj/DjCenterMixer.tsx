@@ -55,9 +55,9 @@ interface DjCenterMixerProps {
 
 const FX_TYPES: Array<{ id: DjFxType; label: string }> = [
   { id: "echo", label: "ECHO" },
-  { id: "reverb", label: "REVERB" },
-  { id: "flanger", label: "FLANG" },
-  { id: "gater", label: "GATER" },
+  { id: "reverb", label: "REV" },
+  { id: "flanger", label: "FLNG" },
+  { id: "gater", label: "GATE" },
 ];
 
 const FX_TARGETS: Array<{ id: DjFxTarget; label: string }> = [
@@ -105,8 +105,13 @@ const DjMiniVuCanvas: React.FC<{ source: "A" | "B" | "master" }> = React.memo(
             holdL = rawL > holdL ? rawL : holdL * 0.88;
             holdR = rawR > holdR ? rawR : holdR * 0.88;
 
-            const w = canvas.width;
-            const h = canvas.height;
+            const rect = canvas.getBoundingClientRect();
+            const w = Math.max(12, Math.floor(rect.width || 14));
+            const h = Math.max(64, Math.floor(rect.height || 88));
+            if (canvas.width !== w || canvas.height !== h) {
+              canvas.width = w;
+              canvas.height = h;
+            }
             ctx.fillStyle = "#07080A";
             ctx.fillRect(0, 0, w, h);
 
@@ -145,8 +150,8 @@ const DjMiniVuCanvas: React.FC<{ source: "A" | "B" | "master" }> = React.memo(
       <canvas
         ref={ref}
         width={14}
-        height={96}
-        className="w-[14px] h-[96px] rounded-[2px] border border-chassis-700 shrink-0"
+        height={88}
+        className="w-[14px] h-full min-h-[76px] rounded-[2px] border border-chassis-700 shrink-0"
       />
     );
   }
@@ -234,9 +239,9 @@ export const DjCenterMixer: React.FC<DjCenterMixerProps> = React.memo(
       ];
 
       return (
-        <div className="flex-1 flex flex-col items-center gap-1.5 bg-chassis-950/70 rounded-[3px] border border-chassis-700 p-1.5">
+        <div className="flex-1 min-h-0 flex flex-col items-center gap-1 bg-chassis-950/70 rounded-[3px] border border-chassis-700 px-1 py-1">
           <span
-            className="text-[9px] font-mono font-bold tracking-[0.08em]"
+            className="text-[8.5px] font-mono font-bold tracking-[0.08em] leading-none shrink-0"
             style={{ color: accent }}
           >
             CH {deck}
@@ -244,7 +249,7 @@ export const DjCenterMixer: React.FC<DjCenterMixerProps> = React.memo(
 
           {/* 3-Band Isolator EQ + Kill */}
           {bands.map((b) => (
-            <div key={b.label} className="flex items-center gap-1">
+            <div key={b.label} className="flex items-center gap-1 shrink-0">
               <StudioKnob
                 value={b.val}
                 min={-24}
@@ -252,20 +257,20 @@ export const DjCenterMixer: React.FC<DjCenterMixerProps> = React.memo(
                 step={0.5}
                 defaultValue={0}
                 bipolarCenter={0}
-                size={28}
+                size={24}
                 accentColor={accent}
                 label={`${b.label} Deck ${deck}`}
                 onChange={(v) => onUpdateChannel(deck, { [b.valKey]: v })}
               />
-              <div className="flex flex-col items-center gap-0.5 w-8">
-                <span className="text-[8px] font-mono text-ink-muted leading-none">
+              <div className="flex flex-col items-center gap-0.5 w-7">
+                <span className="text-[7.5px] font-mono text-ink-muted leading-none">
                   {b.label}
                 </span>
                 <button
                   type="button"
                   {...bindKill(b.killKey, b.killed)}
                   title={`Kill ${b.label} (${eqKillMomentary ? "Momentâneo" : "Trava"})`}
-                  className={`w-full py-px rounded-[2px] border text-[7.5px] font-mono font-bold select-none ${
+                  className={`w-full py-px rounded-[2px] border text-[7px] font-mono font-bold select-none leading-tight ${
                     b.killed
                       ? "bg-signal-red border-[#ef4444] text-ink-primary"
                       : "bg-well border-chassis-700 text-ink-muted hover:text-ink-primary"
@@ -278,7 +283,7 @@ export const DjCenterMixer: React.FC<DjCenterMixerProps> = React.memo(
           ))}
 
           {/* Bipolar LPF/HPF Color Filter */}
-          <div className="w-full pt-1 border-t border-chassis-700/80 flex flex-col items-center gap-0.5">
+          <div className="w-full pt-1 border-t border-chassis-700/80 flex items-center justify-center gap-1 shrink-0">
             <StudioKnob
               value={ch.filter}
               min={-1}
@@ -286,22 +291,22 @@ export const DjCenterMixer: React.FC<DjCenterMixerProps> = React.memo(
               step={0.02}
               defaultValue={0}
               bipolarCenter={0}
-              size={30}
+              size={24}
               accentColor={ch.filter >= 0 ? "#F59E0B" : "#38BDF8"}
               label={`Filter Bipolar Deck ${deck} (LPF / HPF)`}
               onChange={(v) => onUpdateChannel(deck, { filter: v })}
             />
-            <span className="text-[8px] font-mono tabular-nums text-ink-muted">
+            <span className="text-[7.5px] font-mono tabular-nums text-ink-muted leading-tight w-10 truncate">
               {Math.abs(ch.filter) < 0.03
                 ? "FILTER"
                 : ch.filter < 0
-                  ? `LPF ${Math.round(-ch.filter * 100)}%`
-                  : `HPF ${Math.round(ch.filter * 100)}%`}
+                  ? `LP ${Math.round(-ch.filter * 100)}%`
+                  : `HP ${Math.round(ch.filter * 100)}%`}
             </span>
           </div>
 
-          {/* Channel Level Fader + Stereo VU */}
-          <div className="flex items-center justify-center gap-1 pt-0.5">
+          {/* Adaptive Channel Level Fader + Stereo VU */}
+          <div className="flex-1 min-h-[76px] w-full flex items-stretch justify-center gap-1 pt-0.5">
             <StudioFader
               value={ch.gainDb}
               min={-60}
@@ -312,12 +317,12 @@ export const DjCenterMixer: React.FC<DjCenterMixerProps> = React.memo(
               orientation="vertical"
               label={`Volume Deck ${deck}`}
               accentColor={accent}
-              className="h-[96px]"
+              className="h-full min-h-[76px]"
               onChange={(v) => onUpdateChannel(deck, { gainDb: v })}
             />
             <DjMiniVuCanvas source={deck} />
           </div>
-          <span className="text-[8.5px] font-mono tabular-nums text-ink-muted">
+          <span className="text-[8px] font-mono tabular-nums text-ink-muted leading-none shrink-0">
             {formatDb(ch.gainDb)}
           </span>
         </div>
@@ -327,41 +332,56 @@ export const DjCenterMixer: React.FC<DjCenterMixerProps> = React.memo(
     const physicalRenders = renderDevices.filter((d) => !d.isVirtual);
 
     return (
-      <section className="w-[272px] xl:w-[292px] shrink-0 rounded-[4px] bg-chassis-900 border border-chassis-700 flex flex-col overflow-hidden">
+      <section className="w-[264px] xl:w-[288px] shrink-0 h-full min-h-0 rounded-[4px] bg-chassis-900 border border-chassis-700 flex flex-col overflow-hidden">
         {/* Mixer Center Header */}
-        <div className="px-2.5 py-1.5 border-b border-chassis-700 bg-chassis-950 flex items-center justify-between">
+        <div className="shrink-0 px-2 py-1 border-b border-chassis-700 bg-chassis-950 flex items-center justify-between">
           <div className="flex items-center gap-1.5">
             <Sliders className="w-3 h-3 text-signal-amber" />
-            <span className="text-[10px] font-mono uppercase tracking-[0.08em] text-ink-primary font-semibold">
+            <span className="text-[9.5px] font-mono uppercase tracking-[0.08em] text-ink-primary font-semibold">
               BATTLE MIXER
             </span>
           </div>
-          <span className="text-[9px] font-mono text-ink-muted">
+          <span className="text-[8.5px] font-mono text-ink-muted">
             PURE RUST DSP
           </span>
         </div>
 
-        <div className="p-2 flex-1 flex flex-col justify-between gap-2 overflow-y-auto">
-          {/* Dual Channel Strips (EQ + Filter + Faders) */}
-          <div className="flex gap-1.5">
+        {/* Flexible Upper Bay: Dual Channel Strips + Compact 2-Row FX Rack */}
+        <div className="p-1.5 flex-1 min-h-0 flex flex-col gap-1.5 overflow-y-auto">
+          {/* Dual Channel Strips (EQ + Filter + Adaptive Faders) */}
+          <div className="flex-1 min-h-0 flex gap-1.5">
             {renderEqColumn("A", channelA, "#38BDF8")}
             {renderEqColumn("B", channelB, "#F59E0B")}
           </div>
 
-          {/* Pure Rust FX Rack */}
-          <div className="rounded-[3px] bg-chassis-950 border border-chassis-700 p-2 space-y-1.5">
-            <div className="flex items-center justify-between">
-              <span className="flex items-center gap-1 text-[9px] font-mono uppercase tracking-[0.08em] text-ink-secondary font-semibold">
-                <Sparkles className="w-2.5 h-2.5 text-signal-amber" />
-                FX RACK
-              </span>
-              <div className="flex items-center gap-0.5">
+          {/* Compact 2-Row Pure Rust FX Rack */}
+          <div className="shrink-0 rounded-[3px] bg-chassis-950 border border-chassis-700 p-1.5 space-y-1">
+            {/* Row 1: FX Types + Target Bus */}
+            <div className="flex items-center gap-1">
+              <Sparkles className="w-2.5 h-2.5 text-signal-amber shrink-0" />
+              <div className="flex-1 grid grid-cols-4 gap-0.5">
+                {FX_TYPES.map((t) => (
+                  <button
+                    key={t.id}
+                    type="button"
+                    onClick={() => onUpdateFx({ fxType: t.id })}
+                    className={`py-0.5 rounded-[2px] border text-[8px] font-mono font-semibold ${
+                      fx.fxType === t.id
+                        ? "bg-signal-blue/20 border-signal-blue text-signal-blue"
+                        : "bg-well border-chassis-700 text-ink-muted hover:text-ink-primary"
+                    }`}
+                  >
+                    {t.label}
+                  </button>
+                ))}
+              </div>
+              <div className="flex items-center gap-0.5 shrink-0">
                 {FX_TARGETS.map((t) => (
                   <button
                     key={t.id}
                     type="button"
                     onClick={() => onUpdateFx({ target: t.id })}
-                    className={`px-1.5 py-0.5 rounded-[2px] border text-[8.5px] font-mono font-semibold ${
+                    className={`px-1 py-0.5 rounded-[2px] border text-[8px] font-mono font-semibold ${
                       fx.target === t.id
                         ? "bg-chassis-800 border-signal-amber text-signal-amber"
                         : "bg-well border-chassis-700 text-ink-muted hover:text-ink-primary"
@@ -373,25 +393,9 @@ export const DjCenterMixer: React.FC<DjCenterMixerProps> = React.memo(
               </div>
             </div>
 
-            <div className="grid grid-cols-4 gap-1">
-              {FX_TYPES.map((t) => (
-                <button
-                  key={t.id}
-                  type="button"
-                  onClick={() => onUpdateFx({ fxType: t.id })}
-                  className={`py-1 rounded-[2px] border text-[8.5px] font-mono font-semibold ${
-                    fx.fxType === t.id
-                      ? "bg-signal-blue/20 border-signal-blue text-signal-blue"
-                      : "bg-well border-chassis-700 text-ink-muted hover:text-ink-primary"
-                  }`}
-                >
-                  {t.label}
-                </button>
-              ))}
-            </div>
-
-            <div className="flex items-center justify-between gap-2 pt-0.5">
-              <div className="flex items-center gap-1.5">
+            {/* Row 2: Dry/Wet Knob + Beat Division + Power Toggle */}
+            <div className="flex items-center justify-between gap-1.5">
+              <div className="flex items-center gap-1">
                 <StudioKnob
                   value={fx.dryWet}
                   min={0}
@@ -399,19 +403,14 @@ export const DjCenterMixer: React.FC<DjCenterMixerProps> = React.memo(
                   step={0.02}
                   defaultValue={0.35}
                   bipolarCenter={0}
-                  size={28}
+                  size={22}
                   accentColor="#F59E0B"
                   label="FX Dry/Wet"
                   onChange={(v) => onUpdateFx({ dryWet: v })}
                 />
-                <div className="flex flex-col leading-tight">
-                  <span className="text-[8px] font-mono text-ink-muted">
-                    WET
-                  </span>
-                  <span className="text-[9.5px] font-mono tabular-nums text-ink-primary">
-                    {Math.round(fx.dryWet * 100)}%
-                  </span>
-                </div>
+                <span className="text-[8.5px] font-mono tabular-nums text-ink-primary w-7">
+                  {Math.round(fx.dryWet * 100)}%
+                </span>
               </div>
 
               <div className="flex items-center gap-0.5">
@@ -435,7 +434,7 @@ export const DjCenterMixer: React.FC<DjCenterMixerProps> = React.memo(
                 type="button"
                 aria-pressed={fx.enabled}
                 onClick={() => onUpdateFx({ enabled: !fx.enabled })}
-                className={`px-2 py-1 rounded-[2px] border text-[9px] font-mono font-bold ${
+                className={`px-2 py-0.5 rounded-[2px] border text-[8.5px] font-mono font-bold ${
                   fx.enabled
                     ? "bg-signal-amber text-chassis-950 border-signal-amber"
                     : "bg-chassis-800 border-chassis-600 text-ink-secondary hover:text-ink-primary"
@@ -445,20 +444,23 @@ export const DjCenterMixer: React.FC<DjCenterMixerProps> = React.memo(
               </button>
             </div>
           </div>
+        </div>
 
+        {/* Pinned Bottom Bay: CUE FONE + Crossfader (NEVER clipped or pushed off-screen) */}
+        <div className="shrink-0 px-1.5 pb-1.5 pt-1 border-t border-chassis-700/70 bg-chassis-900 flex flex-col gap-1.5">
           {/* Isolated DJ Phone Monitor Bus (`dj_phone_bus`) */}
-          <div className="rounded-[3px] bg-chassis-950 border border-chassis-700 p-2 space-y-1.5">
-            <div className="flex items-center justify-between">
-              <span className="flex items-center gap-1 text-[9px] font-mono uppercase tracking-[0.08em] text-signal-blue font-semibold">
+          <div className="shrink-0 rounded-[3px] bg-chassis-950 border border-chassis-700 px-1.5 py-1 space-y-1">
+            <div className="flex items-center justify-between leading-none">
+              <span className="flex items-center gap-1 text-[8.5px] font-mono uppercase tracking-[0.06em] text-signal-blue font-semibold">
                 <Headphones className="w-2.5 h-2.5" />
-                MONITOR FONE (DJ)
+                CUE FONE (DJ)
               </span>
-              <span className="text-[8px] font-mono text-signal-green">
-                ISOLADO DE B1/B2
+              <span className="text-[7.5px] font-mono text-signal-green">
+                ISOLADO B1/B2
               </span>
             </div>
 
-            <div className="flex items-center gap-2">
+            <div className="flex items-center gap-1.5">
               <select
                 value={cueDeviceId ?? "a1"}
                 onChange={(e) =>
@@ -467,10 +469,10 @@ export const DjCenterMixer: React.FC<DjCenterMixerProps> = React.memo(
                   )
                 }
                 aria-label="Saída de pré-escuta CUE no fone"
-                className="flex-1 min-w-0 h-6 px-1.5 rounded-[2px] bg-well border border-chassis-700 text-[9.5px] text-ink-primary focus:outline-none focus:border-signal-amber truncate cursor-pointer"
+                className="flex-1 min-w-0 h-5 px-1 rounded-[2px] bg-well border border-chassis-700 text-[9px] text-ink-primary focus:outline-none focus:border-signal-amber truncate cursor-pointer"
               >
                 <option value="a1" className="bg-chassis-900">
-                  Fone A1 (Isolado de B1/B2)
+                  Fone A1 (Isolado)
                 </option>
                 {physicalRenders.map((d) => (
                   <option key={d.id} value={d.id} className="bg-chassis-900">
@@ -479,7 +481,7 @@ export const DjCenterMixer: React.FC<DjCenterMixerProps> = React.memo(
                 ))}
               </select>
 
-              <div className="flex items-center gap-1 shrink-0">
+              <div className="flex items-center gap-0.5 shrink-0">
                 <StudioKnob
                   value={cueMix}
                   min={0}
@@ -487,16 +489,16 @@ export const DjCenterMixer: React.FC<DjCenterMixerProps> = React.memo(
                   step={0.05}
                   defaultValue={0}
                   bipolarCenter={0.5}
-                  size={24}
+                  size={20}
                   accentColor="#F59E0B"
                   label="Cue / Master Mix"
                   onChange={(v) => onChangeCueMix(v, cueVolume, false)}
                   onCommit={(v) => onChangeCueMix(v, cueVolume, true)}
                 />
-                <span className="text-[8px] font-mono text-ink-muted">MIX</span>
+                <span className="text-[7.5px] font-mono text-ink-muted">MIX</span>
               </div>
 
-              <div className="flex items-center gap-1 shrink-0">
+              <div className="flex items-center gap-0.5 shrink-0">
                 <StudioKnob
                   value={cueVolume}
                   min={0}
@@ -504,20 +506,20 @@ export const DjCenterMixer: React.FC<DjCenterMixerProps> = React.memo(
                   step={0.05}
                   defaultValue={0.85}
                   bipolarCenter={0}
-                  size={24}
+                  size={20}
                   accentColor="#22C55E"
                   label="Volume Fone CUE"
                   onChange={(v) => onChangeCueMix(cueMix, v, false)}
                   onCommit={(v) => onChangeCueMix(cueMix, v, true)}
                 />
-                <span className="text-[8px] font-mono text-ink-muted">VOL</span>
+                <span className="text-[7.5px] font-mono text-ink-muted">VOL</span>
               </div>
             </div>
           </div>
 
           {/* Crossfader Bay */}
-          <div className="rounded-[3px] bg-chassis-950 border border-chassis-700 p-2 space-y-1.5">
-            <div className="flex items-center justify-between text-[8.5px] font-mono">
+          <div className="shrink-0 rounded-[3px] bg-chassis-950 border border-chassis-700 px-1.5 py-1 space-y-0.5">
+            <div className="flex items-center justify-between text-[8px] font-mono">
               <button
                 type="button"
                 onClick={() => onChangeCrossfader(-1)}
@@ -530,7 +532,7 @@ export const DjCenterMixer: React.FC<DjCenterMixerProps> = React.memo(
                 <button
                   type="button"
                   onClick={() => onChangeCurve("smooth")}
-                  className={`px-1.5 py-px rounded-[1px] text-[8px] font-mono ${
+                  className={`px-1.5 py-px rounded-[1px] text-[7.5px] font-mono ${
                     crossfaderCurve === "smooth"
                       ? "bg-chassis-800 text-ink-primary font-semibold"
                       : "text-ink-muted"
@@ -541,7 +543,7 @@ export const DjCenterMixer: React.FC<DjCenterMixerProps> = React.memo(
                 <button
                   type="button"
                   onClick={() => onChangeCurve("scratchCut")}
-                  className={`px-1.5 py-px rounded-[1px] text-[8px] font-mono ${
+                  className={`px-1.5 py-px rounded-[1px] text-[7.5px] font-mono ${
                     crossfaderCurve === "scratchCut"
                       ? "bg-signal-amber text-chassis-950 font-bold"
                       : "text-ink-muted"

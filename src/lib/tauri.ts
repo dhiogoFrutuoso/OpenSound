@@ -212,6 +212,18 @@ export const tauriApi = {
     invoke<HotCue[]>("dj_clear_hot_cue", { itemId, index }),
   djSetBpm: (deck: DeckId, itemId: string | null, bpm: number) =>
     invoke<number>("dj_set_bpm", { deck, itemId, bpm }),
+  djScaleBpm: (
+    deck: DeckId,
+    itemId: string | null,
+    relativePath: string | null,
+    factor: number
+  ) =>
+    invoke<number>("dj_scale_bpm", {
+      deck,
+      itemId,
+      relativePath,
+      factor,
+    }),
   djSetDeckParams: (payload: DjDeckParamsPayload) =>
     invoke<void>("dj_set_deck_params", { payload }),
   djPlatterTouch: (deck: DeckId, active: boolean) =>

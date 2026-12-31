@@ -513,4 +513,16 @@ mod tests {
         assert!(is_temp_artifact(Path::new("track.mp3.part")));
         assert!(is_temp_artifact(Path::new("config.json.tmp")));
     }
+
+    #[test]
+    fn dj_config_defaults_keyboard_mode_enabled_to_true_and_preserves_explicit_false() {
+        assert!(DjConfig::default().keyboard_mode_enabled);
+
+        let legacy: DjConfig = serde_json::from_str("{}").unwrap();
+        assert!(legacy.keyboard_mode_enabled);
+
+        let explicit_off: DjConfig =
+            serde_json::from_str(r#"{"keyboardModeEnabled": false}"#).unwrap();
+        assert!(!explicit_off.keyboard_mode_enabled);
+    }
 }

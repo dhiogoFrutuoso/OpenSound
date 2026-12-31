@@ -1108,7 +1108,7 @@ pub struct DjConfig {
     pub cue_volume: f32,
     #[serde(default = "default_scratch_sensitivity")]
     pub scratch_sensitivity: f32,
-    #[serde(default)]
+    #[serde(default = "default_keyboard_mode_enabled")]
     pub keyboard_mode_enabled: bool,
     #[serde(default)]
     pub keybindings: DjKeyboardBindings,
@@ -1132,6 +1132,10 @@ fn default_scratch_sensitivity() -> f32 {
     1.0
 }
 
+fn default_keyboard_mode_enabled() -> bool {
+    true
+}
+
 impl Default for DjConfig {
     fn default() -> Self {
         Self {
@@ -1143,7 +1147,7 @@ impl Default for DjConfig {
             cue_mix: 0.0,
             cue_volume: 0.85,
             scratch_sensitivity: 1.0,
-            keyboard_mode_enabled: false,
+            keyboard_mode_enabled: true,
             keybindings: DjKeyboardBindings::default(),
             mini_dock_ids: Vec::new(),
             midi_device_name: None,

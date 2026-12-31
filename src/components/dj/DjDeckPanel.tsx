@@ -191,7 +191,7 @@ export const DjDeckPanel: React.FC<DjDeckPanelProps> = React.memo(
           sum += history[i] - history[i - 1];
         }
         const avgMs = sum / (history.length - 1);
-        const bpm = Math.max(55, Math.min(210, 60000 / avgMs));
+        const bpm = Math.max(35, Math.min(300, 60000 / avgMs));
         void tauriApi.djSetBpm(deck, loaded?.itemId ?? null, bpm);
       }
     }, [deck, loaded]);
@@ -242,7 +242,7 @@ export const DjDeckPanel: React.FC<DjDeckPanelProps> = React.memo(
           const itemId = e.dataTransfer.getData("application/x-opensound-item");
           if (itemId) onDropTrackId(itemId);
         }}
-        className={`flex-1 min-w-[330px] flex flex-col rounded-[4px] bg-chassis-900 border transition-colors duration-75 overflow-hidden ${
+        className={`flex-1 min-w-[310px] min-h-0 flex flex-col rounded-[4px] bg-chassis-900 border transition-colors duration-75 overflow-hidden ${
           dragOver ? accentBorder : "border-chassis-700"
         }`}
       >
@@ -253,15 +253,15 @@ export const DjDeckPanel: React.FC<DjDeckPanelProps> = React.memo(
         />
 
         {/* Deck Header Bar */}
-        <div className="px-2.5 py-1.5 border-b border-chassis-700 bg-chassis-950 flex items-center justify-between gap-2">
-          <div className="flex items-center gap-2 min-w-0">
+        <div className="shrink-0 px-2 py-1 border-b border-chassis-700 bg-chassis-950 flex items-center justify-between gap-1.5">
+          <div className="flex items-center gap-1.5 min-w-0">
             <span
-              className={`px-1.5 py-0.5 rounded-[2px] bg-well border ${accentBorder} ${accentText} text-[10px] font-mono font-bold shrink-0`}
+              className={`px-1.5 py-0.5 rounded-[2px] bg-well border ${accentBorder} ${accentText} text-[9.5px] font-mono font-bold shrink-0`}
             >
               DECK {deck}
             </span>
             <span
-              className="text-[11.5px] font-medium text-ink-primary truncate"
+              className="text-[11px] font-medium text-ink-primary truncate"
               title={loaded?.name ?? "Sem faixa carregada"}
             >
               {loading
@@ -273,13 +273,51 @@ export const DjDeckPanel: React.FC<DjDeckPanelProps> = React.memo(
           </div>
 
           <div className="flex items-center gap-1 shrink-0">
+            <div className="flex items-center bg-well border border-chassis-700 rounded-[2px] p-px">
+              <button
+                type="button"
+                disabled={!loaded}
+                onClick={() => {
+                  if (!loaded) return;
+                  void tauriApi.djScaleBpm(
+                    deck,
+                    loaded.itemId,
+                    loaded.relativePath,
+                    0.5
+                  );
+                }}
+                title="Metade do BPM base (÷2) sem alterar velocidade · recalcula Auto-Loop/Roll e salva em library.json"
+                className="px-1 py-0.5 rounded-[1px] hover:bg-chassis-800 text-[9px] font-mono tabular-nums font-semibold text-ink-secondary hover:text-signal-amber disabled:opacity-35"
+              >
+                ÷2
+              </button>
+              <span className="w-px h-3 bg-chassis-700" />
+              <button
+                type="button"
+                disabled={!loaded}
+                onClick={() => {
+                  if (!loaded) return;
+                  void tauriApi.djScaleBpm(
+                    deck,
+                    loaded.itemId,
+                    loaded.relativePath,
+                    2.0
+                  );
+                }}
+                title="Dobro do BPM base (×2) sem alterar velocidade · recalcula Auto-Loop/Roll e salva em library.json"
+                className="px-1 py-0.5 rounded-[1px] hover:bg-chassis-800 text-[9px] font-mono tabular-nums font-semibold text-ink-secondary hover:text-signal-amber disabled:opacity-35"
+              >
+                ×2
+              </button>
+            </div>
+
             <button
               type="button"
               onPointerDown={(e) => {
                 if (e.button === 0) handleTapTempo();
               }}
               title="Tap Tempo (clique no ritmo para calibrar o BPM)"
-              className="px-1.5 py-0.5 rounded-[2px] bg-chassis-800 hover:bg-chassis-700 border border-chassis-600 text-[9.5px] font-mono text-ink-secondary hover:text-ink-primary"
+              className="px-1.5 py-0.5 rounded-[2px] bg-chassis-800 hover:bg-chassis-700 border border-chassis-600 text-[9px] font-mono text-ink-secondary hover:text-ink-primary"
             >
               TAP
             </button>
@@ -288,8 +326,8 @@ export const DjDeckPanel: React.FC<DjDeckPanelProps> = React.memo(
               type="button"
               disabled={!loaded}
               onClick={() => void tauriApi.djSyncDeck(deck)}
-              title="SYNC: iguala o BPM efetivo ao deck oposto"
-              className="px-1.5 py-0.5 rounded-[2px] bg-chassis-800 hover:bg-chassis-700 border border-chassis-600 text-[9.5px] font-mono font-semibold text-signal-green disabled:opacity-40"
+              title="SYNC inteligente: iguala ao múltiplo musical mais próximo do deck oposto"
+              className="px-1.5 py-0.5 rounded-[2px] bg-chassis-800 hover:bg-chassis-700 border border-chassis-600 text-[9px] font-mono font-semibold text-signal-green disabled:opacity-40"
             >
               SYNC
             </button>
@@ -303,7 +341,7 @@ export const DjDeckPanel: React.FC<DjDeckPanelProps> = React.memo(
                 void tauriApi.djSetDeckParams({ deck, slipEnabled: next });
               }}
               title="Slip Mode: mantém o tempo paralelo avançando durante Scratch, Roll, Loop e Reverse"
-              className={`px-1.5 py-0.5 rounded-[2px] border text-[9.5px] font-mono font-semibold transition-colors duration-75 ${
+              className={`px-1.5 py-0.5 rounded-[2px] border text-[9px] font-mono font-semibold transition-colors duration-75 ${
                 uiState.slipEnabled
                   ? "bg-signal-green/20 border-signal-green text-signal-green"
                   : "bg-well border-chassis-700 text-ink-muted hover:text-ink-secondary"
@@ -321,7 +359,7 @@ export const DjDeckPanel: React.FC<DjDeckPanelProps> = React.memo(
                 void tauriApi.djSetDeckParams({ deck, keyLock: next });
               }}
               title="Key Lock (WSOLA Pure Rust): preserva o tom ao alterar a velocidade (desativa automaticamente durante Scratch)"
-              className={`px-1.5 py-0.5 rounded-[2px] border text-[9.5px] font-mono font-semibold flex items-center gap-0.5 transition-colors duration-75 ${
+              className={`px-1.5 py-0.5 rounded-[2px] border text-[9px] font-mono font-semibold flex items-center gap-0.5 transition-colors duration-75 ${
                 uiState.keyLock
                   ? `${accentBg} ${accentBorder} ${accentText}`
                   : "bg-well border-chassis-700 text-ink-muted hover:text-ink-secondary"
@@ -336,7 +374,7 @@ export const DjDeckPanel: React.FC<DjDeckPanelProps> = React.memo(
                 type="button"
                 onClick={onUnload}
                 title="Ejetar faixa do deck"
-                className="p-1 rounded-[2px] bg-well border border-chassis-700 text-ink-muted hover:text-signal-red"
+                className="p-0.5 rounded-[2px] bg-well border border-chassis-700 text-ink-muted hover:text-signal-red"
               >
                 <ArrowUpFromLine className="w-3 h-3" />
               </button>
@@ -345,7 +383,7 @@ export const DjDeckPanel: React.FC<DjDeckPanelProps> = React.memo(
         </div>
 
         {/* Independent Dual-Bus Routing Bar (FONE A1 / CALL B1-B2 / SÓ FONE PFL) */}
-        <div className="px-2.5 py-1 border-b border-chassis-700 bg-chassis-900/95 flex items-center justify-between gap-2">
+        <div className="shrink-0 px-2 py-0.5 border-b border-chassis-700 bg-chassis-900/95 flex items-center justify-between gap-1.5">
           <div className="flex items-center gap-1">
             <button
               type="button"
@@ -362,13 +400,13 @@ export const DjDeckPanel: React.FC<DjDeckPanelProps> = React.memo(
                 }
               }}
               title="FONE (A1): liga/desliga o som deste deck nos seus ouvidos"
-              className={`px-2 py-0.5 rounded-[2px] border text-[9.5px] font-mono font-bold flex items-center gap-1 select-none transition-colors duration-75 ${
+              className={`px-1.5 py-0.5 rounded-[2px] border text-[9px] font-mono font-bold flex items-center gap-1 select-none transition-colors duration-75 ${
                 uiState.phoneEnabled
                   ? "bg-signal-blue/20 border-signal-blue text-signal-blue"
                   : "bg-well border-chassis-700 text-ink-muted hover:text-ink-secondary"
               }`}
             >
-              <Headphones className="w-3 h-3" />
+              <Headphones className="w-2.5 h-2.5" />
               <span>FONE</span>
             </button>
 
@@ -387,13 +425,13 @@ export const DjDeckPanel: React.FC<DjDeckPanelProps> = React.memo(
                 }
               }}
               title="CALL / NO AR (B1/B2): liga/desliga o envio deste deck para a call e o mixador"
-              className={`px-2 py-0.5 rounded-[2px] border text-[9.5px] font-mono font-bold flex items-center gap-1 select-none transition-colors duration-75 ${
+              className={`px-1.5 py-0.5 rounded-[2px] border text-[9px] font-mono font-bold flex items-center gap-1 select-none transition-colors duration-75 ${
                 uiState.callEnabled
                   ? "bg-signal-green/20 border-signal-green text-signal-green"
                   : "bg-well border-chassis-700 text-ink-muted hover:text-ink-secondary"
               }`}
             >
-              <Radio className="w-3 h-3" />
+              <Radio className="w-2.5 h-2.5" />
               <span>CALL</span>
             </button>
 
@@ -412,7 +450,7 @@ export const DjDeckPanel: React.FC<DjDeckPanelProps> = React.memo(
                 }
               }}
               title="Pré-escuta isolada (1 clique): ativa FONE = ON e CALL = OFF em modo PFL (ouve mesmo com Crossfader no outro deck). Clique novamente para restaurar."
-              className={`px-2 py-0.5 rounded-[2px] border text-[9.5px] font-mono font-bold select-none transition-colors duration-75 ${
+              className={`px-1.5 py-0.5 rounded-[2px] border text-[9px] font-mono font-bold select-none transition-colors duration-75 ${
                 isPhoneOnly
                   ? "bg-signal-blue text-chassis-950 border-signal-blue"
                   : "bg-chassis-800 border-chassis-600 text-ink-secondary hover:text-signal-blue hover:border-signal-blue/60"
@@ -422,15 +460,25 @@ export const DjDeckPanel: React.FC<DjDeckPanelProps> = React.memo(
             </button>
           </div>
 
-          <span
-            className={`px-1.5 py-0.5 rounded-[2px] border text-[8.5px] font-mono font-bold tracking-[0.06em] shrink-0 ${routingStatus.cls}`}
-          >
-            {routingStatus.label}
-          </span>
+          <div className="flex items-center gap-1.5 shrink-0">
+            {loaded && (
+              <span
+                title="BPM base da faixa (use ÷2 ou ×2 no topo para ajustar a oitava)"
+                className="px-1.5 py-0.5 rounded-[2px] bg-well border border-chassis-700 text-[9px] font-mono tabular-nums text-ink-primary"
+              >
+                {loaded.bpm.toFixed(1)} BPM
+              </span>
+            )}
+            <span
+              className={`px-1.5 py-0.5 rounded-[2px] border text-[8.5px] font-mono font-bold tracking-[0.06em] shrink-0 ${routingStatus.cls}`}
+            >
+              {routingStatus.label}
+            </span>
+          </div>
         </div>
 
         {/* Main Deck Body */}
-        <div className="p-2.5 flex-1 flex flex-col gap-2 min-h-0">
+        <div className="p-2 flex-1 min-h-0 flex flex-col justify-between gap-1.5 overflow-y-auto">
           {/* 60 FPS Interactive Waveform */}
           <DjWaveformCanvas
             deck={deck}
@@ -442,16 +490,16 @@ export const DjDeckPanel: React.FC<DjDeckPanelProps> = React.memo(
           />
 
           {/* Platter + Transport + Pitch Fader */}
-          <div className="flex items-center justify-between gap-2.5">
+          <div className="flex items-center justify-between gap-2 shrink-0">
             {/* Transport & Vinyl One-Shot Effects */}
-            <div className="flex flex-col gap-1.5 w-[108px] shrink-0">
+            <div className="flex flex-col gap-1 w-[102px] shrink-0">
               <button
                 type="button"
                 disabled={!loaded}
                 onPointerDown={(e) => {
                   if (e.button === 0) handleTogglePlay();
                 }}
-                className={`h-9 rounded-[3px] border font-mono text-[11px] font-bold flex items-center justify-center gap-1.5 transition-colors duration-75 disabled:opacity-40 ${
+                className={`h-8 rounded-[3px] border font-mono text-[10.5px] font-bold flex items-center justify-center gap-1.5 transition-colors duration-75 disabled:opacity-40 ${
                   uiState.playing
                     ? "bg-signal-green/20 border-signal-green text-signal-green"
                     : "bg-chassis-800 border-chassis-600 text-ink-primary hover:border-signal-green/60"
@@ -490,7 +538,7 @@ export const DjDeckPanel: React.FC<DjDeckPanelProps> = React.memo(
                   void tauriApi.djSetBeatCut(deck, false);
                 }}
                 title="Beat Cut / Transform: corte seco momentâneo para punchline"
-                className={`h-7 rounded-[2px] border font-mono text-[9.5px] font-bold flex items-center justify-center gap-1 select-none disabled:opacity-40 ${
+                className={`h-6 rounded-[2px] border font-mono text-[9px] font-bold flex items-center justify-center gap-1 select-none disabled:opacity-40 ${
                   uiState.beatCut
                     ? "bg-signal-red border-[#ef4444] text-ink-primary"
                     : "bg-chassis-800 border-chassis-600 text-ink-primary hover:border-signal-red/60"
@@ -511,7 +559,7 @@ export const DjDeckPanel: React.FC<DjDeckPanelProps> = React.memo(
                     void tauriApi.djTriggerBackspin(deck);
                   }}
                   title="Backspin (vinil girando rápido para trás)"
-                  className="h-6 rounded-[2px] bg-well hover:bg-chassis-800 border border-chassis-700 hover:border-chassis-600 text-[8.5px] font-mono font-semibold text-ink-secondary hover:text-ink-primary disabled:opacity-40"
+                  className="h-[22px] rounded-[2px] bg-well hover:bg-chassis-800 border border-chassis-700 hover:border-chassis-600 text-[8.5px] font-mono font-semibold text-ink-secondary hover:text-ink-primary disabled:opacity-40"
                 >
                   SPIN
                 </button>
@@ -535,7 +583,7 @@ export const DjDeckPanel: React.FC<DjDeckPanelProps> = React.memo(
                     void tauriApi.djSetVinylBrake(deck, false, brakeDurationMs);
                   }}
                   title="Vinyl Brake: freia o prato até 0.0x e retoma ao soltar"
-                  className={`h-6 rounded-[2px] border text-[8.5px] font-mono font-semibold disabled:opacity-40 ${
+                  className={`h-[22px] rounded-[2px] border text-[8.5px] font-mono font-semibold disabled:opacity-40 ${
                     uiState.brake
                       ? "bg-signal-amber text-chassis-950 border-signal-amber"
                       : "bg-well border-chassis-700 text-ink-secondary hover:text-ink-primary"
@@ -563,7 +611,7 @@ export const DjDeckPanel: React.FC<DjDeckPanelProps> = React.memo(
                     void tauriApi.djSetReverse(deck, false);
                   }}
                   title="Reverse Momentâneo (-1.0x)"
-                  className={`h-6 rounded-[2px] border text-[8.5px] font-mono font-semibold flex items-center justify-center gap-0.5 disabled:opacity-40 ${
+                  className={`h-[22px] rounded-[2px] border text-[8.5px] font-mono font-semibold flex items-center justify-center gap-0.5 disabled:opacity-40 ${
                     uiState.reverse
                       ? "bg-signal-red/25 border-signal-red text-signal-red"
                       : "bg-well border-chassis-700 text-ink-secondary hover:text-ink-primary"
@@ -583,7 +631,7 @@ export const DjDeckPanel: React.FC<DjDeckPanelProps> = React.memo(
                     void tauriApi.djTriggerEchoOut(deck);
                   }}
                   title="Echo Out: corta o deck deixando a cauda do eco sincronizada no BPM"
-                  className={`h-6 rounded-[2px] border text-[8.5px] font-mono font-semibold flex items-center justify-center gap-0.5 disabled:opacity-40 ${
+                  className={`h-[22px] rounded-[2px] border text-[8.5px] font-mono font-semibold flex items-center justify-center gap-0.5 disabled:opacity-40 ${
                     uiState.echoOut
                       ? `${accentBg} ${accentBorder} ${accentText}`
                       : "bg-well border-chassis-700 text-ink-secondary hover:text-ink-primary"
@@ -600,7 +648,7 @@ export const DjDeckPanel: React.FC<DjDeckPanelProps> = React.memo(
               <DjJogWheelCanvas
                 deck={deck}
                 accentColor={accentColor}
-                size={132}
+                responsive
                 scratchSensitivity={scratchSensitivity}
                 onPlatterTouch={(active) =>
                   void tauriApi.djPlatterTouch(deck, active)
@@ -613,7 +661,7 @@ export const DjDeckPanel: React.FC<DjDeckPanelProps> = React.memo(
             </div>
 
             {/* Pitch Tempo Fader (±8% / ±16% / ±50%) */}
-            <div className="flex flex-col items-center gap-1 w-[62px] shrink-0">
+            <div className="flex flex-col items-center gap-0.5 w-[56px] shrink-0 self-stretch">
               <button
                 type="button"
                 onClick={() => {
@@ -621,7 +669,7 @@ export const DjDeckPanel: React.FC<DjDeckPanelProps> = React.memo(
                   setPitchRange(PITCH_RANGES[(idx + 1) % PITCH_RANGES.length]);
                 }}
                 title="Alterar alcance do Pitch (±8%, ±16%, ±50%)"
-                className="w-full py-0.5 rounded-[2px] bg-well border border-chassis-700 text-[9px] font-mono tabular-nums text-ink-secondary hover:text-ink-primary"
+                className="w-full py-0.5 rounded-[2px] bg-well border border-chassis-700 text-[8.5px] font-mono tabular-nums text-ink-secondary hover:text-ink-primary"
               >
                 ±{pitchRange}%
               </button>
@@ -636,14 +684,14 @@ export const DjDeckPanel: React.FC<DjDeckPanelProps> = React.memo(
                 orientation="vertical"
                 label={`Pitch Deck ${deck}`}
                 accentColor={accentColor}
-                className="h-[104px]"
+                className="flex-1 min-h-[68px]"
                 onChange={(val) => {
                   onUpdateUi({ pitchPercent: val });
                   void tauriApi.djSetDeckParams({ deck, pitchPercent: val });
                 }}
               />
 
-              <span className="text-[9px] font-mono tabular-nums text-ink-secondary">
+              <span className="text-[8.5px] font-mono tabular-nums text-ink-secondary leading-none">
                 {uiState.pitchPercent >= 0 ? "+" : ""}
                 {uiState.pitchPercent.toFixed(1)}%
               </span>
@@ -651,14 +699,14 @@ export const DjDeckPanel: React.FC<DjDeckPanelProps> = React.memo(
           </div>
 
           {/* Beat Roll (Momentary Stutter) + Auto-Loop Row */}
-          <div className="grid grid-cols-1 xl:grid-cols-2 gap-1.5">
+          <div className="grid grid-cols-2 gap-1.5 shrink-0">
             {/* Beat Roll */}
-            <div className="rounded-[3px] bg-well border border-chassis-700 p-1.5 space-y-1">
-              <div className="flex items-center justify-between text-[8.5px] font-mono uppercase tracking-[0.08em] text-ink-muted">
-                <span>BEAT ROLL (SEGURE)</span>
+            <div className="rounded-[3px] bg-well border border-chassis-700 p-1 space-y-0.5">
+              <div className="flex items-center justify-between text-[8px] font-mono uppercase tracking-[0.06em] text-ink-muted leading-none">
+                <span>BEAT ROLL</span>
                 <span className={accentText}>STUTTER</span>
               </div>
-              <div className="grid grid-cols-4 gap-1">
+              <div className="grid grid-cols-4 gap-0.5">
                 {BEAT_ROLL_STEPS.map((st) => {
                   const active = uiState.activeRoll === st.beats;
                   return (
@@ -681,7 +729,7 @@ export const DjDeckPanel: React.FC<DjDeckPanelProps> = React.memo(
                         onUpdateUi({ activeRoll: null });
                         void tauriApi.djSetBeatRoll(deck, false, st.beats);
                       }}
-                      className={`h-6 rounded-[2px] border text-[9.5px] font-mono tabular-nums font-semibold select-none disabled:opacity-40 ${
+                      className={`h-[22px] rounded-[2px] border text-[9px] font-mono tabular-nums font-semibold select-none disabled:opacity-40 ${
                         active
                           ? "bg-signal-amber text-chassis-950 border-signal-amber"
                           : "bg-chassis-800 border-chassis-700 text-ink-secondary hover:text-ink-primary hover:border-chassis-600"
@@ -695,10 +743,10 @@ export const DjDeckPanel: React.FC<DjDeckPanelProps> = React.memo(
             </div>
 
             {/* Auto-Loop + /2 / x2 */}
-            <div className="rounded-[3px] bg-well border border-chassis-700 p-1.5 space-y-1">
-              <div className="flex items-center justify-between text-[8.5px] font-mono uppercase tracking-[0.08em] text-ink-muted">
+            <div className="rounded-[3px] bg-well border border-chassis-700 p-1 space-y-0.5">
+              <div className="flex items-center justify-between text-[8px] font-mono uppercase tracking-[0.06em] text-ink-muted leading-none">
                 <span>AUTO-LOOP</span>
-                <div className="flex items-center gap-1">
+                <div className="flex items-center gap-0.5">
                   <button
                     type="button"
                     disabled={!loaded}
@@ -728,7 +776,7 @@ export const DjDeckPanel: React.FC<DjDeckPanelProps> = React.memo(
                   </button>
                 </div>
               </div>
-              <div className="grid grid-cols-5 gap-1">
+              <div className="grid grid-cols-5 gap-0.5">
                 {AUTO_LOOP_STEPS.map((lp) => {
                   const active = uiState.loopBeats === lp.beats;
                   return (
@@ -741,7 +789,7 @@ export const DjDeckPanel: React.FC<DjDeckPanelProps> = React.memo(
                         onUpdateUi({ loopBeats: next });
                         void tauriApi.djSetAutoLoop(deck, lp.beats);
                       }}
-                      className={`h-6 rounded-[2px] border text-[9.5px] font-mono tabular-nums font-semibold disabled:opacity-40 ${
+                      className={`h-[22px] rounded-[2px] border text-[9px] font-mono tabular-nums font-semibold disabled:opacity-40 ${
                         active
                           ? "bg-signal-green/25 border-signal-green text-signal-green"
                           : "bg-chassis-800 border-chassis-700 text-ink-secondary hover:text-ink-primary hover:border-chassis-600"
@@ -756,11 +804,11 @@ export const DjDeckPanel: React.FC<DjDeckPanelProps> = React.memo(
           </div>
 
           {/* 8 Hot Cue Performance Pads (2x4) — Left-click mark/jump, Right-click clear */}
-          <div className="space-y-1">
-            <div className="flex items-center justify-between text-[8.5px] font-mono uppercase tracking-[0.08em] text-ink-muted">
+          <div className="space-y-1 shrink-0">
+            <div className="flex items-center justify-between text-[8px] font-mono uppercase tracking-[0.06em] text-ink-muted leading-none">
               <span className="flex items-center gap-1">
                 <Disc3 className="w-2.5 h-2.5" />
-                HOT CUES (8 PADS)
+                HOT CUES (1–8)
               </span>
               <span>ESQ: MARCAR/DISPARAR · DIR: APAGAR</span>
             </div>
@@ -781,7 +829,7 @@ export const DjDeckPanel: React.FC<DjDeckPanelProps> = React.memo(
                     style={{
                       borderColor: cue ? padColor : undefined,
                     }}
-                    className={`relative h-9 rounded-[3px] border px-1.5 flex flex-col justify-between py-1 text-left select-none disabled:opacity-35 transition-colors duration-75 ${
+                    className={`relative h-7 xl:h-8 rounded-[3px] border px-1.5 flex flex-col justify-between py-0.5 text-left select-none disabled:opacity-35 transition-colors duration-75 ${
                       cue
                         ? "bg-chassis-800 hover:bg-chassis-700"
                         : "bg-well border-chassis-700 hover:border-chassis-600"
@@ -794,17 +842,17 @@ export const DjDeckPanel: React.FC<DjDeckPanelProps> = React.memo(
                         opacity: cue ? 1 : 0.25,
                       }}
                     />
-                    <div className="flex items-center justify-between w-full leading-none">
-                      <span className="text-[9px] font-mono font-bold text-ink-primary">
+                    <div className="flex items-center justify-between w-full leading-none pt-0.5">
+                      <span className="text-[8.5px] font-mono tabular-nums font-bold text-ink-primary">
                         {idx + 1}
                       </span>
                       {keyBadge && (
-                        <span className="text-[8px] font-mono px-1 bg-chassis-950 border border-chassis-600 rounded-[1px] text-signal-amber">
+                        <span className="text-[7.5px] font-mono px-1 bg-chassis-950 border border-chassis-600 rounded-[1px] text-signal-amber">
                           {keyBadge}
                         </span>
                       )}
                     </div>
-                    <span className="text-[9px] font-mono tabular-nums text-ink-secondary leading-none truncate">
+                    <span className="text-[8.5px] font-mono tabular-nums text-ink-secondary leading-none truncate">
                       {cue ? formatDurationMs(cue.positionMs) : "---"}
                     </span>
                   </button>

@@ -1336,6 +1336,12 @@ pub async fn dj_load_track(
         audio: decoded,
         base_bpm: detected_bpm,
     })?;
+    {
+        use std::sync::atomic::Ordering;
+        let d = &state.audio.dj().atomics.decks[deck.index()];
+        d.base_bpm.store(detected_bpm, Ordering::Relaxed);
+        d.effective_bpm.store(detected_bpm, Ordering::Relaxed);
+    }
 
     Ok(DjDeckLoadedPayload {
         deck,
@@ -1453,7 +1459,7 @@ pub fn dj_set_bpm(
     item_id: Option<String>,
     bpm: f32,
 ) -> AppResult<f32> {
-    let clamped = (bpm.clamp(55.0, 210.0) * 10.0).round() / 10.0;
+    let clamped = (bpm.clamp(35.0, 300.0) * 10.0).round() / 10.0;
     state
         .audio
         .dj()
@@ -1469,6 +1475,73 @@ pub fn dj_set_bpm(
         }
     }
     Ok(clamped)
+}
+
+#[tauri::command]
+pub fn dj_scale_bpm(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    deck: DeckId,
+    item_id: Option<String>,
+    relative_path: Option<String>,
+    factor: f32,
+) -> AppResult<f32> {
+    if !factor.is_finite() || factor <= 0.0 {
+        return Err(AppError::Validation(
+            "Fator de escala de BPM inválido.".to_string(),
+        ));
+    }
+    let current_bpm = {
+        use std::sync::atomic::Ordering;
+        let live = state.audio.dj().atomics.decks[deck.index()]
+            .base_bpm
+            .load(Ordering::Relaxed);
+        if live.is_finite() && live > 10.0 {
+            live
+        } else {
+            120.0
+        }
+    };
+    let next_bpm = ((current_bpm * factor).clamp(35.0, 300.0) * 10.0).round() / 10.0;
+    state.audio.dj().send(DjRtCommand::SetBaseBpm {
+        deck,
+        bpm: next_bpm,
+    })?;
+    {
+        use std::sync::atomic::Ordering;
+        let d = &state.audio.dj().atomics.decks[deck.index()];
+        let pitch_pct = d.pitch_percent.load(Ordering::Relaxed).clamp(-50.0, 50.0);
+        let pitch_ratio = (1.0 + pitch_pct / 100.0).clamp(0.5, 1.5);
+        d.base_bpm.store(next_bpm, Ordering::Relaxed);
+        d.effective_bpm
+            .store(next_bpm * pitch_ratio, Ordering::Relaxed);
+    }
+
+    if let Ok(mut lib) = state.library.write() {
+        let normalized_rel = relative_path
+            .as_deref()
+            .map(|p| p.replace('\\', "/").to_ascii_lowercase());
+        let matched_idx = normalized_rel
+            .as_deref()
+            .and_then(|rel| {
+                lib.items
+                    .iter()
+                    .position(|i| i.relative_path.replace('\\', "/").to_ascii_lowercase() == rel)
+            })
+            .or_else(|| {
+                item_id
+                    .as_deref()
+                    .and_then(|id| lib.items.iter().position(|i| i.id == id))
+            });
+
+        if let Some(idx) = matched_idx {
+            lib.items[idx].bpm = Some(next_bpm);
+            let _ = storage::save_library(&lib);
+            let _ = app.emit("library:updated", &lib.items);
+        }
+    }
+
+    Ok(next_bpm)
 }
 
 #[derive(Debug, Clone, serde::Deserialize)]

@@ -165,6 +165,7 @@ pub fn run() {
             commands::dj_clear_hot_cue,
             commands::dj_jump_hot_cue,
             commands::dj_set_bpm,
+            commands::dj_scale_bpm,
             commands::dj_set_deck_params,
             commands::dj_platter_touch,
             commands::dj_platter_delta,

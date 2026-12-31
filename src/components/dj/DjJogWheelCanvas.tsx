@@ -14,6 +14,7 @@ interface DjJogWheelCanvasProps {
   deck: DeckId;
   accentColor: string;
   size?: number;
+  responsive?: boolean;
   scratchSensitivity?: number;
   onPlatterTouch: (active: boolean) => void;
   onPlatterDelta: (deltaSamples: number) => void;
@@ -32,6 +33,7 @@ export const DjJogWheelCanvas: React.FC<DjJogWheelCanvasProps> = React.memo(
     deck,
     accentColor,
     size = 136,
+    responsive = true,
     scratchSensitivity = 1.0,
     onPlatterTouch,
     onPlatterDelta,
@@ -51,7 +53,11 @@ export const DjJogWheelCanvas: React.FC<DjJogWheelCanvasProps> = React.memo(
         const canvas = canvasRef.current;
         if (canvas) {
           const dpr = Math.min(window.devicePixelRatio || 1, 2);
-          const targetPx = Math.floor(size * dpr);
+          const rect = canvas.getBoundingClientRect();
+          const cssSize = responsive
+            ? Math.max(88, Math.floor(Math.min(rect.width, rect.height) || size))
+            : size;
+          const targetPx = Math.floor(cssSize * dpr);
           if (canvas.width !== targetPx || canvas.height !== targetPx) {
             canvas.width = targetPx;
             canvas.height = targetPx;
@@ -60,15 +66,15 @@ export const DjJogWheelCanvas: React.FC<DjJogWheelCanvasProps> = React.memo(
           const ctx = canvas.getContext("2d");
           if (ctx) {
             const tel = getDeckTelemetry(deck);
-            const cx = size * 0.5;
-            const cy = size * 0.5;
-            const outerR = size * 0.48;
-            const vinylR = size * 0.41;
-            const hubR = size * 0.17;
+            const cx = cssSize * 0.5;
+            const cy = cssSize * 0.5;
+            const outerR = cssSize * 0.48;
+            const vinylR = cssSize * 0.41;
+            const hubR = cssSize * 0.19;
 
             ctx.save();
             ctx.scale(dpr, dpr);
-            ctx.clearRect(0, 0, size, size);
+            ctx.clearRect(0, 0, cssSize, cssSize);
 
             // Outer knurled aluminum pitch-bend rim
             ctx.beginPath();
@@ -165,7 +171,7 @@ export const DjJogWheelCanvas: React.FC<DjJogWheelCanvasProps> = React.memo(
 
             // Crisp live BPM / Scratch speed readout inside spindle display
             ctx.fillStyle = tel.loaded ? "#E8ECF1" : "#5B6475";
-            ctx.font = "bold 10px monospace";
+            ctx.font = cssSize < 116 ? "bold 9px monospace" : "bold 10px monospace";
             ctx.textAlign = "center";
             ctx.fillText(
               tel.loaded ? tel.effectiveBpm.toFixed(1) : "---",
@@ -173,7 +179,7 @@ export const DjJogWheelCanvas: React.FC<DjJogWheelCanvasProps> = React.memo(
               cy + 1
             );
             ctx.fillStyle = tel.platterTouched ? "#F59E0B" : accentColor;
-            ctx.font = "8px monospace";
+            ctx.font = cssSize < 116 ? "7.5px monospace" : "8px monospace";
             ctx.fillText(
               tel.platterTouched
                 ? `${tel.speed >= 0 ? "+" : ""}${tel.speed.toFixed(1)}x`
@@ -181,7 +187,7 @@ export const DjJogWheelCanvas: React.FC<DjJogWheelCanvasProps> = React.memo(
                   ? `${tel.pitchPercent >= 0 ? "+" : ""}${tel.pitchPercent.toFixed(1)}%`
                   : `DECK ${deck}`,
               cx,
-              cy + 11
+              cy + (cssSize < 116 ? 10 : 11)
             );
 
             ctx.restore();
@@ -192,7 +198,7 @@ export const DjJogWheelCanvas: React.FC<DjJogWheelCanvasProps> = React.memo(
 
       rafId = window.requestAnimationFrame(render);
       return () => window.cancelAnimationFrame(rafId);
-    }, [deck, accentColor, size]);
+    }, [deck, accentColor, size, responsive]);
 
     const getAngleAndDist = (e: React.PointerEvent<HTMLCanvasElement>) => {
       const rect = e.currentTarget.getBoundingClientRect();
@@ -270,7 +276,14 @@ export const DjJogWheelCanvas: React.FC<DjJogWheelCanvasProps> = React.memo(
         onPointerMove={handlePointerMove}
         onPointerUp={handlePointerUp}
         onPointerCancel={handlePointerUp}
-        style={{ width: size, height: size }}
+        style={
+          responsive
+            ? {
+                width: "clamp(104px, 15vh, 146px)",
+                height: "clamp(104px, 15vh, 146px)",
+              }
+            : { width: size, height: size }
+        }
         title="Prato Vinil 33⅓ RPM: arraste o disco para Scratch real (funciona pausado ou tocando) · borda externa para Nudge"
         className="cursor-grab active:cursor-grabbing touch-none select-none shrink-0"
       />

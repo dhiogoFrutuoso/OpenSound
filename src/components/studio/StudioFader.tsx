@@ -160,6 +160,7 @@ export const StudioFader: React.FC<StudioFaderProps> = ({
   };
 
   if (orientation === "vertical") {
+    const hasCustomHeight = /\b(h-|flex-1)\b/.test(className);
     return (
       <div
         ref={trackRef}
@@ -178,7 +179,7 @@ export const StudioFader: React.FC<StudioFaderProps> = ({
         onWheel={handleWheel}
         onKeyDown={handleKeyDown}
         title={`${label} (Arraste · Shift fino · Duplo clique reseta)`}
-        className={`relative w-7 h-36 flex items-center justify-center cursor-ns-resize touch-none select-none ${className}`}
+        className={`relative w-7 ${hasCustomHeight ? "" : "h-36"} flex items-center justify-center cursor-ns-resize touch-none select-none ${className}`}
       >
         {/* Recessed track slot */}
         <div className="relative w-1.5 h-full bg-well border border-chassis-700 rounded-[2px] overflow-hidden">

@@ -9,8 +9,8 @@ use tauri::ipc::Channel;
 
 use crate::audio::decoder::DecodedAudio;
 use crate::audio::dj_dsp::{
-    crossfader_gains, sample_hermite_stereo, DjBipolarFilter, DjFxRack, DjThreeBandIsolator,
-    ScratchAntiAliasFilter, WsolaKeyLock,
+    compute_smart_sync_pitch_percent, crossfader_gains, sample_hermite_stereo, DjBipolarFilter,
+    DjFxRack, DjThreeBandIsolator, ScratchAntiAliasFilter, WsolaKeyLock,
 };
 use crate::audio::dsp::{
     db_to_linear, ramp_frames, soft_limit, GainRamp, TARGET_CHANNELS, TARGET_SAMPLE_RATE,
@@ -59,6 +59,10 @@ pub enum DjRtCommand {
     SetBaseBpm {
         deck: DeckId,
         bpm: f32,
+    },
+    ScaleBaseBpm {
+        deck: DeckId,
+        factor: f32,
     },
     PlatterTouch {
         deck: DeckId,
@@ -339,6 +343,7 @@ struct RealtimeDeck {
     roll_active: bool,
     roll_start: f64,
     roll_end: f64,
+    roll_beats: f32,
 
     // Beat Cut & Echo Out
     beat_cut_active: bool,
@@ -394,6 +399,7 @@ impl RealtimeDeck {
             roll_active: false,
             roll_start: 0.0,
             roll_end: 0.0,
+            roll_beats: 0.125,
             beat_cut_active: false,
             echo_out_active: false,
             echo_out_ramp: GainRamp::new(1.0),
@@ -411,8 +417,36 @@ impl RealtimeDeck {
 
     #[inline]
     fn frames_per_beat(&self) -> f64 {
-        let bpm = self.base_bpm.clamp(55.0, 210.0) as f64;
+        let bpm = self.base_bpm.clamp(35.0, 300.0) as f64;
         (f64::from(TARGET_SAMPLE_RATE) * 60.0) / bpm
+    }
+
+    /// Updates `base_bpm` without altering current pitch/playback velocity, immediately
+    /// recalculating active Auto-Loop and Beat Roll boundaries to match the new beat grid.
+    fn set_base_bpm(&mut self, bpm: f32) {
+        if !bpm.is_finite() || bpm <= 0.0 {
+            return;
+        }
+        self.base_bpm = (bpm.clamp(35.0, 300.0) * 10.0).round() / 10.0;
+        let fpb = self.frames_per_beat();
+
+        if self.loop_active {
+            let len = (fpb * f64::from(self.loop_beats.clamp(0.125, 32.0))).max(256.0);
+            self.loop_end = self.loop_start + len;
+            if self.playhead >= self.loop_end {
+                let offset = (self.playhead - self.loop_start).rem_euclid(len);
+                self.jump_with_xfade(self.loop_start + offset);
+            }
+        }
+
+        if self.roll_active {
+            let len = (fpb * f64::from(self.roll_beats.clamp(0.03125, 4.0))).max(256.0);
+            self.roll_end = self.roll_start + len;
+            if self.playhead >= self.roll_end {
+                let offset = (self.playhead - self.roll_start).rem_euclid(len);
+                self.jump_with_xfade(self.roll_start + offset);
+            }
+        }
     }
 
     #[inline]
@@ -869,7 +903,7 @@ impl DjRealtimeSource {
                         let _ = self.reclaim_prod.try_push(old);
                     }
                     d.audio = Some(audio);
-                    d.base_bpm = base_bpm.clamp(55.0, 210.0);
+                    d.base_bpm = (base_bpm.clamp(35.0, 300.0) * 10.0).round() / 10.0;
                     d.playing = false;
                     d.playhead = 0.0;
                     d.scratch_target_pos = 0.0;
@@ -892,6 +926,12 @@ impl DjRealtimeSource {
                     self.atomics.decks[idx]
                         .pitch_percent
                         .store(0.0, Ordering::Relaxed);
+                    self.atomics.decks[idx]
+                        .base_bpm
+                        .store(d.base_bpm, Ordering::Relaxed);
+                    self.atomics.decks[idx]
+                        .effective_bpm
+                        .store(d.base_bpm, Ordering::Relaxed);
                 }
                 DjRtCommand::UnloadTrack { deck } => {
                     let idx = deck.index();
@@ -950,7 +990,38 @@ impl DjRealtimeSource {
                 }
                 DjRtCommand::SetBaseBpm { deck, bpm } => {
                     let idx = deck.index();
-                    self.decks[idx].base_bpm = bpm.clamp(55.0, 210.0);
+                    self.decks[idx].set_base_bpm(bpm);
+                    let updated_bpm = self.decks[idx].base_bpm;
+                    let pitch_pct = self.atomics.decks[idx]
+                        .pitch_percent
+                        .load(Ordering::Relaxed)
+                        .clamp(-50.0, 50.0);
+                    let pitch_ratio = (1.0 + pitch_pct / 100.0).clamp(0.5, 1.5);
+                    self.atomics.decks[idx]
+                        .base_bpm
+                        .store(updated_bpm, Ordering::Relaxed);
+                    self.atomics.decks[idx]
+                        .effective_bpm
+                        .store(updated_bpm * pitch_ratio, Ordering::Relaxed);
+                }
+                DjRtCommand::ScaleBaseBpm { deck, factor } => {
+                    let idx = deck.index();
+                    if factor.is_finite() && factor > 0.0 {
+                        let next_bpm = self.decks[idx].base_bpm * factor;
+                        self.decks[idx].set_base_bpm(next_bpm);
+                        let updated_bpm = self.decks[idx].base_bpm;
+                        let pitch_pct = self.atomics.decks[idx]
+                            .pitch_percent
+                            .load(Ordering::Relaxed)
+                            .clamp(-50.0, 50.0);
+                        let pitch_ratio = (1.0 + pitch_pct / 100.0).clamp(0.5, 1.5);
+                        self.atomics.decks[idx]
+                            .base_bpm
+                            .store(updated_bpm, Ordering::Relaxed);
+                        self.atomics.decks[idx]
+                            .effective_bpm
+                            .store(updated_bpm * pitch_ratio, Ordering::Relaxed);
+                    }
                 }
                 DjRtCommand::PlatterTouch { deck, active }
                 | DjRtCommand::JogTouch { deck, active } => {
@@ -1035,8 +1106,9 @@ impl DjRealtimeSource {
                     let slip = self.atomics.decks[idx].slip_enabled.load(Ordering::Relaxed);
                     let d = &mut self.decks[idx];
                     if active {
-                        let len = (d.frames_per_beat() * f64::from(beats.clamp(0.03125, 4.0)))
-                            .max(256.0);
+                        let clamped_beats = beats.clamp(0.03125, 4.0);
+                        let len = (d.frames_per_beat() * f64::from(clamped_beats)).max(256.0);
+                        d.roll_beats = clamped_beats;
                         d.roll_start = d.playhead;
                         d.roll_end = d.playhead + len;
                         d.roll_active = true;
@@ -1088,12 +1160,16 @@ impl DjRealtimeSource {
                         .pitch_percent
                         .load(Ordering::Relaxed);
                     let target_eff_bpm = opp_bpm * (1.0 + opp_pitch / 100.0);
-                    let my_base = self.decks[idx].base_bpm.max(40.0);
-                    let required_ratio = (target_eff_bpm / my_base).clamp(0.5, 1.5);
-                    let required_pitch_pct = ((required_ratio - 1.0) * 100.0).clamp(-50.0, 50.0);
+                    let my_base = self.decks[idx].base_bpm.max(35.0);
+                    let required_pitch_pct =
+                        compute_smart_sync_pitch_percent(my_base, target_eff_bpm);
                     self.atomics.decks[idx]
                         .pitch_percent
                         .store(required_pitch_pct, Ordering::Relaxed);
+                    let pitch_ratio = (1.0 + required_pitch_pct / 100.0).clamp(0.5, 1.5);
+                    self.atomics.decks[idx]
+                        .effective_bpm
+                        .store(my_base * pitch_ratio, Ordering::Relaxed);
                 }
                 DjRtCommand::TriggerEchoOut { deck } => {
                     let idx = deck.index();
@@ -1865,5 +1941,143 @@ mod tests {
         }
         assert!(src.decks[0].current_velocity.abs() < 1e-4);
         assert!(call_buf.iter().all(|&x| x.abs() < 1e-5));
+    }
+
+    #[test]
+    fn scale_base_bpm_halve_and_double_keeps_pitch_intact_and_recalculates_loops() {
+        let cfg = DjConfig::default();
+        let (ctrl, mut src, _reclaim) = DjController::create(&cfg);
+        let track = make_sine_track(220.0, 0.5, 48_000 * 10);
+
+        ctrl.send(DjRtCommand::LoadTrack {
+            deck: DeckId::A,
+            audio: track,
+            base_bpm: 120.0,
+        })
+        .unwrap();
+
+        let mut call_buf = [0.0_f32; 512];
+        let mut phone_buf = [0.0_f32; 512];
+        src.render_block_48k(&mut call_buf, &mut phone_buf);
+
+        // Set +6.0% pitch and start playback with an active 4-beat Auto-Loop
+        ctrl.atomics.decks[0]
+            .pitch_percent
+            .store(6.0, Ordering::Relaxed);
+        ctrl.send(DjRtCommand::SetPlaying {
+            deck: DeckId::A,
+            playing: true,
+        })
+        .unwrap();
+        ctrl.send(DjRtCommand::SetAutoLoop {
+            deck: DeckId::A,
+            beats: 4.0,
+        })
+        .unwrap();
+        src.render_block_48k(&mut call_buf, &mut phone_buf);
+
+        let initial_loop_len = src.decks[0].loop_end - src.decks[0].loop_start;
+        // 4 beats at 120 BPM @ 48 kHz = 4 * 24_000 = 96_000 frames
+        assert!(
+            (initial_loop_len - 96_000.0).abs() < 1.0,
+            "Expected 96_000 frames loop at 120 BPM, got {initial_loop_len}"
+        );
+
+        // Trigger ÷2 -> BPM becomes 60.0, pitch stays +6.0%, loop doubles to 192_000 frames
+        ctrl.send(DjRtCommand::ScaleBaseBpm {
+            deck: DeckId::A,
+            factor: 0.5,
+        })
+        .unwrap();
+        src.render_block_48k(&mut call_buf, &mut phone_buf);
+
+        assert!((src.decks[0].base_bpm - 60.0).abs() < 0.05);
+        assert!(
+            (ctrl.atomics.decks[0].pitch_percent.load(Ordering::Relaxed) - 6.0).abs() < 1e-4,
+            "÷2 must NOT change current pitch_percent"
+        );
+        assert!(
+            (src.decks[0].current_velocity - 1.06).abs() < 0.01,
+            "÷2 must NOT alter current playback speed"
+        );
+        let halved_bpm_loop_len = src.decks[0].loop_end - src.decks[0].loop_start;
+        assert!(
+            (halved_bpm_loop_len - 192_000.0).abs() < 1.0,
+            "4-beat loop at 60 BPM should be 192_000 frames, got {halved_bpm_loop_len}"
+        );
+
+        // Trigger ×2 -> BPM returns to 120.0, pitch stays +6.0%, loop returns to 96_000 frames
+        ctrl.send(DjRtCommand::ScaleBaseBpm {
+            deck: DeckId::A,
+            factor: 2.0,
+        })
+        .unwrap();
+        src.render_block_48k(&mut call_buf, &mut phone_buf);
+
+        assert!((src.decks[0].base_bpm - 120.0).abs() < 0.05);
+        assert!(
+            (ctrl.atomics.decks[0].pitch_percent.load(Ordering::Relaxed) - 6.0).abs() < 1e-4,
+            "×2 must NOT change current pitch_percent"
+        );
+        let doubled_bpm_loop_len = src.decks[0].loop_end - src.decks[0].loop_start;
+        assert!(
+            (doubled_bpm_loop_len - 96_000.0).abs() < 1.0,
+            "4-beat loop back at 120 BPM should be 96_000 frames, got {doubled_bpm_loop_len}"
+        );
+    }
+
+    #[test]
+    fn smart_sync_deck_aligns_across_octaves_without_half_or_double_stretch() {
+        let cfg = DjConfig::default();
+        let (ctrl, mut src, _reclaim) = DjController::create(&cfg);
+        let track_a = make_sine_track(330.0, 0.4, 48_000 * 2);
+        let track_b = make_sine_track(440.0, 0.4, 48_000 * 2);
+
+        // Case 1: Deck A detected at double-time (210.0) vs Master Deck B (103.4)
+        ctrl.send(DjRtCommand::LoadTrack {
+            deck: DeckId::A,
+            audio: Arc::clone(&track_a),
+            base_bpm: 210.0,
+        })
+        .unwrap();
+        ctrl.send(DjRtCommand::LoadTrack {
+            deck: DeckId::B,
+            audio: Arc::clone(&track_b),
+            base_bpm: 103.4,
+        })
+        .unwrap();
+        ctrl.send(DjRtCommand::SyncDeck { deck: DeckId::A })
+            .unwrap();
+
+        let mut call_buf = [0.0_f32; 512];
+        let mut phone_buf = [0.0_f32; 512];
+        src.render_block_48k(&mut call_buf, &mut phone_buf);
+
+        let pitch_a = ctrl.atomics.decks[0].pitch_percent.load(Ordering::Relaxed);
+        assert!(
+            pitch_a.abs() < 5.0 && (pitch_a - (-1.5238)).abs() < 0.15,
+            "SYNC must match nearest octave (~-1.52%), not stretch to -50%: got {pitch_a}"
+        );
+
+        // Case 2: Deck A at half-time (58.6) vs Master Deck B (120.0)
+        ctrl.send(DjRtCommand::SetBaseBpm {
+            deck: DeckId::A,
+            bpm: 58.6,
+        })
+        .unwrap();
+        ctrl.send(DjRtCommand::SetBaseBpm {
+            deck: DeckId::B,
+            bpm: 120.0,
+        })
+        .unwrap();
+        ctrl.send(DjRtCommand::SyncDeck { deck: DeckId::A })
+            .unwrap();
+        src.render_block_48k(&mut call_buf, &mut phone_buf);
+
+        let pitch_a_half = ctrl.atomics.decks[0].pitch_percent.load(Ordering::Relaxed);
+        assert!(
+            pitch_a_half.abs() < 5.0 && (pitch_a_half - 2.389).abs() < 0.15,
+            "SYNC must match nearest octave (~+2.39%), not stretch to +50%: got {pitch_a_half}"
+        );
     }
 }

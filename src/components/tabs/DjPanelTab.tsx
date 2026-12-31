@@ -367,7 +367,7 @@ export const DjPanelTab: React.FC = () => {
   const scratchSensitivity = djConfig?.scratchSensitivity ?? 1.0;
   const brakeDurationMs =
     brakeSpeed === "short" ? 260 : brakeSpeed === "long" ? 1450 : 680;
-  const keyboardMode = djConfig?.keyboardModeEnabled ?? false;
+  const keyboardMode = djConfig?.keyboardModeEnabled ?? true;
 
   // Refs for fresh state inside high-speed keyboard performance listener
   const djConfigRef = useRef<DjConfig | null>(djConfig);
@@ -403,7 +403,14 @@ export const DjPanelTab: React.FC = () => {
     };
 
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.repeat || isEditableElement(e.target)) return;
+      if (
+        e.repeat ||
+        isEditableElement(e.target) ||
+        isEditableElement(document.activeElement) ||
+        document.querySelector('[role="dialog"], [aria-modal="true"]') !== null
+      ) {
+        return;
+      }
       const kb = djConfigRef.current?.keybindings;
       if (!kb) return;
       const code = e.code;
@@ -577,12 +584,12 @@ export const DjPanelTab: React.FC = () => {
     : ["F1", "F2", "F3", "F4", "F5", "F6"];
 
   return (
-    <div className="h-full flex flex-col bg-chassis-950 overflow-hidden">
+    <div className="h-full min-h-0 flex flex-col bg-chassis-950 overflow-hidden">
       {/* Top DJ Battle Console Bar */}
-      <div className="shrink-0 h-10 px-3 border-b border-chassis-700 bg-chassis-900 flex items-center justify-between gap-3">
-        <div className="flex items-center gap-2.5 min-w-0">
+      <div className="shrink-0 h-8 px-2.5 border-b border-chassis-700 bg-chassis-900 flex items-center justify-between gap-2">
+        <div className="flex items-center gap-2 min-w-0">
           <Disc3 className="w-3.5 h-3.5 text-signal-amber shrink-0" />
-          <span className="text-[11px] font-mono uppercase tracking-[0.08em] text-ink-primary font-semibold truncate">
+          <span className="text-[10.5px] font-mono uppercase tracking-[0.08em] text-ink-primary font-semibold truncate">
             PAINEL DJ · BATALHA DE RIMA &amp; PERFORMANCE AO VIVO
           </span>
 
@@ -671,13 +678,13 @@ export const DjPanelTab: React.FC = () => {
               }
             }}
             title="Modo Teclado DJ: 1-8 Hot Cues · Q/P Beat Cut · W/E/I/O Roll · A/L Spin · S/K Brake · D/J Rev · Setas Crossfader · F1-F6 Mini-Dock"
-            className={`flex items-center gap-1.5 px-2.5 py-1 rounded-[2px] border text-[10.5px] font-mono font-semibold transition-colors duration-75 ${
+            className={`flex items-center gap-1.5 px-2 py-0.5 rounded-[2px] border text-[10px] font-mono font-semibold transition-colors duration-75 ${
               keyboardMode
                 ? "bg-signal-amber text-chassis-950 border-signal-amber"
                 : "bg-chassis-800 border-chassis-600 text-ink-secondary hover:text-ink-primary"
             }`}
           >
-            <Keyboard className="w-3.5 h-3.5" />
+            <Keyboard className="w-3 h-3" />
             <span>TECLADO DJ: {keyboardMode ? "ON" : "OFF"}</span>
           </button>
 
@@ -688,13 +695,13 @@ export const DjPanelTab: React.FC = () => {
               void refreshMidiDevices();
               setMidiModalOpen(true);
             }}
-            className={`flex items-center gap-1.5 px-2.5 py-1 rounded-[2px] border text-[10.5px] font-mono font-semibold transition-colors duration-75 ${
+            className={`flex items-center gap-1.5 px-2 py-0.5 rounded-[2px] border text-[10px] font-mono font-semibold transition-colors duration-75 ${
               djConfig?.midiDeviceName
                 ? "bg-signal-green/15 border-signal-green/60 text-signal-green"
                 : "bg-chassis-800 border-chassis-600 text-ink-secondary hover:text-ink-primary"
             }`}
           >
-            <Usb className="w-3.5 h-3.5" />
+            <Usb className="w-3 h-3" />
             <span className="max-w-[140px] truncate">
               {djConfig?.midiDeviceName ?? "MIDI / LEARN"}
             </span>
@@ -703,7 +710,7 @@ export const DjPanelTab: React.FC = () => {
       </div>
 
       {/* Main Dual-Deck + Center Battle Mixer Bay */}
-      <div className="flex-1 min-h-0 flex items-stretch gap-2.5 p-2.5 overflow-x-auto overflow-y-auto">
+      <div className="flex-1 min-h-0 flex items-stretch gap-2 p-2 overflow-x-auto overflow-y-hidden">
         <DjDeckPanel
           deck="A"
           loaded={djDecks.A}
