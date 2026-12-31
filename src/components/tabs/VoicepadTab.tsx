@@ -22,6 +22,7 @@ import { useAppStore } from "../../store/useAppStore";
 import type { SoundItem } from "../../types";
 import { PadEditModal } from "../modals/PadEditModal";
 import { ScrubBar } from "../studio/ScrubBar";
+import { SfxVolumeControl } from "../studio/SfxVolumeControl";
 import { StudioKnob } from "../studio/StudioKnob";
 
 type SectionFilter = "all" | "efeitos" | "sons";
@@ -441,8 +442,10 @@ export const VoicepadTab: React.FC = () => {
           />
         </div>
 
-        {/* Section Filter & Sync */}
-        <div className="flex items-center gap-2">
+        {/* Dedicated SFX Master Volume + Section Filter & Sync */}
+        <div className="flex flex-wrap items-center gap-2">
+          <SfxVolumeControl />
+
           <div className="flex items-center bg-well border border-chassis-700 rounded-[3px] p-0.5 text-[11px]">
             <button
               type="button"

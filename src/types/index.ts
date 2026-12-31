@@ -5,6 +5,7 @@ export type AudioCategory = "efeitos" | "sons";
 export interface AppConfig {
   libraryDir: string;
   masterVolume: number;
+  sfxMasterGainDb: number;
   outputDevice: string | null;
   mixer: MixerConfig;
   apo: ApoConfig;
@@ -349,6 +350,9 @@ export interface DjDeckTelemetry {
   slipActive: boolean;
   keyLock: boolean;
   cueEnabled: boolean;
+  phoneEnabled: boolean;
+  callEnabled: boolean;
+  platterTouched: boolean;
   loopActive: boolean;
   loopStartMs: number;
   loopEndMs: number;
@@ -385,6 +389,8 @@ export interface DjDeckParamsPayload {
   slipEnabled?: boolean;
   keyLock?: boolean;
   cueEnabled?: boolean;
+  phoneEnabled?: boolean;
+  callEnabled?: boolean;
 }
 
 export interface DjKeyboardBindings {
@@ -437,6 +443,7 @@ export interface DjConfig {
   cueDeviceName: string | null;
   cueMix: number;
   cueVolume: number;
+  scratchSensitivity: number;
   keyboardModeEnabled: boolean;
   keybindings: DjKeyboardBindings;
   miniDockIds: string[];

@@ -241,10 +241,16 @@ fn dispatch_deck_midi(
                 let _ = dj.send(DjRtCommand::SyncDeck { deck });
             }
         }
-        "cueHeadphone" => {
+        "cueHeadphone" | "phone" => {
             if pressed {
-                let cur = d.cue_enabled.load(Ordering::Relaxed);
-                d.cue_enabled.store(!cur, Ordering::Relaxed);
+                let cur = d.phone_enabled.load(Ordering::Relaxed);
+                d.phone_enabled.store(!cur, Ordering::Relaxed);
+            }
+        }
+        "call" => {
+            if pressed {
+                let cur = d.call_enabled.load(Ordering::Relaxed);
+                d.call_enabled.store(!cur, Ordering::Relaxed);
             }
         }
         "gain" => {

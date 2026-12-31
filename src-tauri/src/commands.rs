@@ -220,6 +220,26 @@ pub fn set_master_volume(
     Ok(clamped)
 }
 
+/// Lock-free dedicated Voicepad & Mini-Dock SFX master gain (`-60 dB` = silence to `+6 dB`).
+/// Persists to `%APPDATA%\OpenSound\config.json` when `persist == true`.
+#[tauri::command]
+pub fn set_sfx_master_gain(
+    state: State<'_, AppState>,
+    gain_db: f32,
+    persist: bool,
+) -> AppResult<f32> {
+    let clamped = state.audio.set_sfx_master_gain_db(gain_db);
+    let mut cfg = state
+        .config
+        .write()
+        .map_err(|_| AppError::LockPoisoned("config"))?;
+    cfg.sfx_master_gain_db = clamped;
+    if persist {
+        storage::save_config(&cfg)?;
+    }
+    Ok(clamped)
+}
+
 #[tauri::command]
 pub async fn play_effect(state: State<'_, AppState>, id: String) -> AppResult<()> {
     let (lib_dir, item) = {
@@ -1467,6 +1487,8 @@ pub struct DjDeckParamsPayload {
     pub slip_enabled: Option<bool>,
     pub key_lock: Option<bool>,
     pub cue_enabled: Option<bool>,
+    pub phone_enabled: Option<bool>,
+    pub call_enabled: Option<bool>,
 }
 
 #[tauri::command]
@@ -1521,11 +1543,40 @@ pub fn dj_set_deck_params(state: State<'_, AppState>, payload: DjDeckParamsPaylo
     if let Some(v) = payload.cue_enabled {
         d.cue_enabled.store(v, Ordering::Relaxed);
     }
+    if let Some(v) = payload.phone_enabled {
+        d.phone_enabled.store(v, Ordering::Relaxed);
+    }
+    if let Some(v) = payload.call_enabled {
+        d.call_enabled.store(v, Ordering::Relaxed);
+    }
+}
+
+#[tauri::command]
+pub fn dj_platter_touch(state: State<'_, AppState>, deck: DeckId, active: bool) -> AppResult<()> {
+    state
+        .audio
+        .dj()
+        .send(DjRtCommand::PlatterTouch { deck, active })
+}
+
+#[tauri::command]
+pub fn dj_platter_delta(
+    state: State<'_, AppState>,
+    deck: DeckId,
+    delta_samples: f64,
+) -> AppResult<()> {
+    state.audio.dj().send(DjRtCommand::PlatterDelta {
+        deck,
+        delta_samples,
+    })
 }
 
 #[tauri::command]
 pub fn dj_jog_touch(state: State<'_, AppState>, deck: DeckId, active: bool) -> AppResult<()> {
-    state.audio.dj().send(DjRtCommand::JogTouch { deck, active })
+    state
+        .audio
+        .dj()
+        .send(DjRtCommand::PlatterTouch { deck, active })
 }
 
 #[tauri::command]

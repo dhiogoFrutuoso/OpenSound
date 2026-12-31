@@ -14,8 +14,8 @@ use crate::audio::apo_installer::APO_DIRECT_DEVICE_SENTINEL;
 use crate::audio::decoder::DecodedAudio;
 use crate::audio::dj::{DjController, DjRealtimeSource};
 use crate::audio::dsp::{
-    BlockMeterStats, MasterBusDsp, MasterDspParams, StripDspChain, StripDspParams, TARGET_CHANNELS,
-    TARGET_SAMPLE_RATE,
+    db_to_linear, ramp_frames, BlockMeterStats, GainRamp, MasterBusDsp, MasterDspParams,
+    StripDspChain, StripDspParams, TARGET_CHANNELS, TARGET_SAMPLE_RATE,
 };
 use crate::audio::engine::VoicepadRealtimeSource;
 use crate::audio::wasapi::{self, WasapiStreamHandle, DEFAULT_DEVICE_SENTINEL};
@@ -343,8 +343,10 @@ struct MixerRealtimeKernel {
     cue_output: Option<HeapProd<f32>>,
     // Pre-allocated audio scratch buffers (never reallocated)
     strip_scratch: [f32; MIXER_BLOCK_SAMPLES],
-    dj_scratch: [f32; MIXER_BLOCK_SAMPLES],
-    dj_cue_scratch: [f32; MIXER_BLOCK_SAMPLES],
+    dj_call_scratch: [f32; MIXER_BLOCK_SAMPLES],
+    dj_phone_scratch: [f32; MIXER_BLOCK_SAMPLES],
+    dj_call_gain_ramp: GainRamp,
+    dj_call_ramp_len: usize,
     master_accum: [[f32; MIXER_BLOCK_SAMPLES]; MASTER_BUS_COUNT],
 }
 
@@ -370,8 +372,10 @@ impl MixerRealtimeKernel {
             master_outputs: [const { None }; MASTER_BUS_COUNT],
             cue_output: None,
             strip_scratch: [0.0; MIXER_BLOCK_SAMPLES],
-            dj_scratch: [0.0; MIXER_BLOCK_SAMPLES],
-            dj_cue_scratch: [0.0; MIXER_BLOCK_SAMPLES],
+            dj_call_scratch: [0.0; MIXER_BLOCK_SAMPLES],
+            dj_phone_scratch: [0.0; MIXER_BLOCK_SAMPLES],
+            dj_call_gain_ramp: GainRamp::new(1.0),
+            dj_call_ramp_len: ramp_frames(TARGET_SAMPLE_RATE, 3.0),
             master_accum: [[0.0; MIXER_BLOCK_SAMPLES]; MASTER_BUS_COUNT],
         }
     }
@@ -451,6 +455,9 @@ impl MixerRealtimeKernel {
             }
         }
 
+        self.dj_call_scratch.fill(0.0);
+        self.dj_phone_scratch.fill(0.0);
+
         // 3. Process every active input strip (HW 1-3, App 1-N, Internal Voicepad & DJ)
         for slot in 0..MAX_TOTAL_STRIPS {
             let strip_atom = &self.atomics.strips[slot];
@@ -458,14 +465,13 @@ impl MixerRealtimeKernel {
                 continue;
             }
 
-            if slot == INTERNAL_STRIP_SLOT {
-                // Phase 1 Voicepad + Phase 3 DJ Master sum cleanly inside Internal Strip at 48 kHz f32 stereo
+            let is_internal = slot == INTERNAL_STRIP_SLOT;
+            if is_internal {
+                // Render Phase 1 Voicepad and Phase 3 Dual-Bus DJ independently so `dj_call_bus`
+                // and `dj_phone_bus` are NEVER merged or duplicated on A1/B1/B2.
                 self.voicepad.render_block_48k(&mut self.strip_scratch);
                 self.dj
-                    .render_block_48k(&mut self.dj_scratch, &mut self.dj_cue_scratch);
-                for i in 0..MIXER_BLOCK_SAMPLES {
-                    self.strip_scratch[i] += self.dj_scratch[i];
-                }
+                    .render_block_48k(&mut self.dj_call_scratch, &mut self.dj_phone_scratch);
             } else if let Some(cons) = self.strip_inputs[slot].as_mut() {
                 // Clock-drift protection on capture ring buffers
                 let occ = cons.occupied_len();
@@ -487,11 +493,34 @@ impl MixerRealtimeKernel {
             let is_solo = strip_atom.solo.load(Ordering::Relaxed);
             let silenced_by_solo = any_solo && !is_solo;
 
-            let stats = self.strip_dsps[slot].process_block(
+            let mut stats = self.strip_dsps[slot].process_block(
                 &mut self.strip_scratch,
                 &params,
                 silenced_by_solo,
             );
+
+            // Apply internal strip gain/mute/solo smoothly to `dj_call_bus` while keeping it
+            // strictly separated from `A1` headphones.
+            let mut dj_call_peak_l = 0.0_f32;
+            let mut dj_call_peak_r = 0.0_f32;
+            if is_internal {
+                let target_call_gain = if params.muted || silenced_by_solo {
+                    0.0
+                } else {
+                    db_to_linear(params.gain_db.clamp(-60.0, 12.0))
+                };
+                self.dj_call_gain_ramp
+                    .set_target(target_call_gain, self.dj_call_ramp_len);
+                for frame in self.dj_call_scratch.as_chunks_mut::<TARGET_CHANNELS>().0 {
+                    let g = self.dj_call_gain_ramp.next_value();
+                    frame[0] *= g;
+                    frame[1] *= g;
+                    dj_call_peak_l = dj_call_peak_l.max(frame[0].abs());
+                    dj_call_peak_r = dj_call_peak_r.max(frame[1].abs());
+                }
+                stats.peak_l = stats.peak_l.max(dj_call_peak_l);
+                stats.peak_r = stats.peak_r.max(dj_call_peak_r);
+            }
             strip_atom.publish_meter(stats);
 
             // Route processed strip stereo block simultaneously into enabled Master Buses (A1..B2)
@@ -503,27 +532,49 @@ impl MixerRealtimeKernel {
             {
                 mask &= !(1 << MixerBusId::B1.index());
             }
-            if mask != 0 && (stats.peak_l > 1e-7 || stats.peak_r > 1e-7) {
-                for bus_idx in 0..MASTER_BUS_COUNT {
-                    if (mask & (1 << bus_idx)) != 0 {
-                        let dst = &mut self.master_accum[bus_idx];
-                        for i in 0..MIXER_BLOCK_SAMPLES {
-                            dst[i] += self.strip_scratch[i];
+
+            if mask != 0 {
+                // Voicepad / Hardware / App strip audio
+                let has_strip_audio = self
+                    .strip_scratch
+                    .iter()
+                    .any(|&s| s.abs() > 1e-7);
+                if has_strip_audio {
+                    for bus_idx in 0..MASTER_BUS_COUNT {
+                        if (mask & (1 << bus_idx)) != 0 {
+                            let dst = &mut self.master_accum[bus_idx];
+                            for i in 0..MIXER_BLOCK_SAMPLES {
+                                dst[i] += self.strip_scratch[i];
+                            }
+                        }
+                    }
+                }
+
+                // DJ Call Bus (`dj_call_bus`): route exclusively to broadcast/non-A1 buses
+                // (`B1`, `B2`, and optionally `A2`/`A3`), NEVER into `A1` monitor headphones!
+                if is_internal && (dj_call_peak_l > 1e-7 || dj_call_peak_r > 1e-7) {
+                    let call_mask = mask & !(1 << MixerBusId::A1.index());
+                    for bus_idx in 0..MASTER_BUS_COUNT {
+                        if (call_mask & (1 << bus_idx)) != 0 {
+                            let dst = &mut self.master_accum[bus_idx];
+                            for i in 0..MIXER_BLOCK_SAMPLES {
+                                dst[i] += self.dj_call_scratch[i];
+                            }
                         }
                     }
                 }
             }
         }
 
-        // 4. Isolated DJ PFL CUE output:
+        // 4. Isolated DJ Monitor Phone Bus (`dj_phone_bus`):
         //    - If dedicated headphone device is attached, send strictly to `cue_output`.
-        //    - Otherwise mix exclusively into A1 (main headphones) — NEVER into B1 or B2!
+        //    - Otherwise mix exclusively into A1 (main headphones) — NEVER into B1, B2, A2, or A3!
         if let Some(cue_prod) = self.cue_output.as_mut() {
-            let _ = cue_prod.push_slice(&self.dj_cue_scratch);
+            let _ = cue_prod.push_slice(&self.dj_phone_scratch);
         } else if self.atomics.cue_mix_into_a1.load(Ordering::Relaxed) {
             let a1_buf = &mut self.master_accum[MixerBusId::A1.index()];
             for i in 0..MIXER_BLOCK_SAMPLES {
-                a1_buf[i] += self.dj_cue_scratch[i];
+                a1_buf[i] += self.dj_phone_scratch[i];
             }
         }
 
@@ -1302,4 +1353,139 @@ fn build_meter_frame(atomics: &SharedMixerAtomics) -> MixerMeterFrame {
     }
 
     MixerMeterFrame { strips, masters }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::audio::dj::DjRtCommand;
+    use crate::audio::engine::VoicepadTestHarness;
+    use crate::models::DeckId;
+
+    #[test]
+    fn mixer_kernel_routes_dj_call_phone_without_bleed_and_scales_sfx_independently() {
+        let dj_cfg = DjConfig {
+            cue_volume: 1.0,
+            ..Default::default()
+        };
+        let (dj_ctrl, dj_src, _dj_rec) = DjController::create(&dj_cfg);
+        let vp_harness = VoicepadTestHarness::new(0.0);
+        let vp_source = vp_harness.source;
+        let mut vp_ctrl = vp_harness.ctrl;
+
+        let atomics = Arc::new(SharedMixerAtomics::new());
+        let mixer_cfg = MixerConfig::default();
+        // Default Internal Strip has BOTH `a1: true` AND `b1: true`!
+        for strip in &mixer_cfg.strips {
+            if let Some(slot) = MixerEngine::slot_index_for_strip_id(&strip.id) {
+                atomics.strips[slot].apply_config(strip);
+            }
+        }
+        for master in &mixer_cfg.masters {
+            atomics.masters[master.id.index()].apply_config(master);
+        }
+
+        let (_cmd_prod, cmd_cons) = HeapRb::<MixerRtCommand>::new(16).split();
+        let (rec_prod, _rec_cons) = HeapRb::<ReclaimEndpoint>::new(16).split();
+
+        // Trigger constant +0.25 SFX on Voicepad
+        vp_ctrl.trigger_constant_sfx(0.25, 48_000);
+
+        // Load Deck A (+0.30, CALL=ON, FONE=OFF) and Deck B (-0.40, CALL=OFF, FONE=ON)
+        let track_a = Arc::new(DecodedAudio {
+            samples: vec![0.30; 48_000 * TARGET_CHANNELS],
+            sample_rate: TARGET_SAMPLE_RATE,
+            channels: TARGET_CHANNELS,
+            duration_ms: 1000,
+        });
+        let track_b = Arc::new(DecodedAudio {
+            samples: vec![-0.40; 48_000 * TARGET_CHANNELS],
+            sample_rate: TARGET_SAMPLE_RATE,
+            channels: TARGET_CHANNELS,
+            duration_ms: 1000,
+        });
+        dj_ctrl
+            .send(DjRtCommand::LoadTrack {
+                deck: DeckId::A,
+                audio: track_a,
+                base_bpm: 120.0,
+            })
+            .unwrap();
+        dj_ctrl
+            .send(DjRtCommand::LoadTrack {
+                deck: DeckId::B,
+                audio: track_b,
+                base_bpm: 120.0,
+            })
+            .unwrap();
+        dj_ctrl.atomics.decks[0]
+            .call_enabled
+            .store(true, Ordering::Relaxed);
+        dj_ctrl.atomics.decks[0]
+            .phone_enabled
+            .store(false, Ordering::Relaxed);
+        dj_ctrl.atomics.decks[1]
+            .call_enabled
+            .store(false, Ordering::Relaxed);
+        dj_ctrl.atomics.decks[1]
+            .phone_enabled
+            .store(true, Ordering::Relaxed);
+        dj_ctrl.set_crossfader(-1.0); // Full Deck A on crossfader
+        dj_ctrl
+            .send(DjRtCommand::SetPlaying {
+                deck: DeckId::A,
+                playing: true,
+            })
+            .unwrap();
+        dj_ctrl
+            .send(DjRtCommand::SetPlaying {
+                deck: DeckId::B,
+                playing: true,
+            })
+            .unwrap();
+
+        let mut kernel = MixerRealtimeKernel::new(
+            cmd_cons,
+            rec_prod,
+            Arc::clone(&atomics),
+            vp_source,
+            dj_src,
+            None,
+        );
+
+        // Settle ramps with SFX at 0.0 dB
+        for _ in 0..5 {
+            kernel.process_block();
+        }
+        let a1_with_sfx = kernel.master_accum[MixerBusId::A1.index()][510];
+        let b1_with_sfx = kernel.master_accum[MixerBusId::B1.index()][510];
+
+        // B1 should be Deck A (+0.30) + Voicepad SFX (+0.25) = +0.55 (NO Deck B!)
+        assert!(
+            (b1_with_sfx - 0.55).abs() < 0.03,
+            "Expected B1 = Deck A (+0.30) + SFX (+0.25) ≈ +0.55, got {b1_with_sfx}"
+        );
+        // A1 should be Deck B (-0.40) + Voicepad SFX (+0.25) = -0.15 (NO Deck A!)
+        assert!(
+            (a1_with_sfx - (-0.15)).abs() < 0.03,
+            "Expected A1 = Deck B (-0.40) + SFX (+0.25) ≈ -0.15, got {a1_with_sfx}"
+        );
+
+        // Now mute ONLY Voicepad SFX (-60 dB): Decks A and B must remain completely unaffected!
+        vp_ctrl.set_sfx_gain_db(-60.0);
+        for _ in 0..4 {
+            kernel.process_block();
+        }
+        let a1_sfx_muted = kernel.master_accum[MixerBusId::A1.index()][510];
+        let b1_sfx_muted = kernel.master_accum[MixerBusId::B1.index()][510];
+
+        assert!(
+            (b1_sfx_muted - 0.30).abs() < 0.02,
+            "Expected B1 = Deck A (+0.30) only when SFX muted, got {b1_sfx_muted}"
+        );
+        assert!(
+            (a1_sfx_muted - (-0.40)).abs() < 0.02,
+            "Expected A1 = Deck B (-0.40) only when SFX muted, got {a1_sfx_muted}"
+        );
+    }
 }

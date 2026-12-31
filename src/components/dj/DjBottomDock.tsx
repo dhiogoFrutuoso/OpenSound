@@ -10,6 +10,7 @@ import {
 } from "lucide-react";
 import { formatDurationMs } from "../../lib/tauri";
 import type { DeckId, SoundItem } from "../../types";
+import { SfxVolumeControl } from "../studio/SfxVolumeControl";
 
 interface DjBottomDockProps {
   effects: SoundItem[];
@@ -272,6 +273,11 @@ export const DjBottomDock: React.FC<DjBottomDockProps> = React.memo(
               );
             })}
           </div>
+
+          <div className="h-6 w-px bg-chassis-700 shrink-0" />
+
+          {/* Synchronized Voicepad / Mini-Dock SFX Volume Control */}
+          <SfxVolumeControl compact />
         </div>
       </div>
     );

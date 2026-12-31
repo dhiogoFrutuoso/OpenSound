@@ -5,6 +5,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::thread;
 use std::time::Duration;
 
+use atomic_float::AtomicF32;
 use ringbuf::traits::{Consumer, Producer, Split};
 use ringbuf::{HeapCons, HeapProd, HeapRb};
 use tauri::ipc::Channel;
@@ -30,6 +31,9 @@ use crate::models::{
 /// Pre-allocated fixed polyphonic slots on the audio callback thread (zero heap growth).
 const MAX_EFFECT_VOICES: usize = 32;
 const RING_CAPACITY: usize = 256;
+const SFX_MASTER_MIN_DB: f32 = -60.0;
+const SFX_MASTER_MAX_DB: f32 = 6.0;
+const SFX_MASTER_RAMP_MS: f32 = 3.0;
 
 /// Lock-free commands sent from control threads into the real-time Voicepad generator.
 enum AudioCommand {
@@ -67,6 +71,7 @@ enum VoiceLifecycleEvent {
 /// Shared lock-free atomics between the real-time Voicepad generator and control/telemetry threads.
 struct SharedAtomics {
     master_volume_bits: AtomicU32,
+    sfx_master_gain: AtomicF32,
     peak_l_bits: AtomicU32,
     peak_r_bits: AtomicU32,
     preview_playing: AtomicBool,
@@ -75,9 +80,15 @@ struct SharedAtomics {
 }
 
 impl SharedAtomics {
-    fn new(initial_master_volume: f32) -> Self {
+    fn new(initial_master_volume: f32, initial_sfx_gain_db: f32) -> Self {
+        let clamped_sfx_db = if initial_sfx_gain_db.is_finite() {
+            initial_sfx_gain_db.clamp(SFX_MASTER_MIN_DB, SFX_MASTER_MAX_DB)
+        } else {
+            0.0
+        };
         Self {
             master_volume_bits: AtomicU32::new(initial_master_volume.clamp(0.0, 1.5).to_bits()),
+            sfx_master_gain: AtomicF32::new(db_to_linear(clamped_sfx_db)),
             peak_l_bits: AtomicU32::new(0.0_f32.to_bits()),
             peak_r_bits: AtomicU32::new(0.0_f32.to_bits()),
             preview_playing: AtomicBool::new(false),
@@ -89,6 +100,23 @@ impl SharedAtomics {
     #[inline]
     fn master_volume(&self) -> f32 {
         f32::from_bits(self.master_volume_bits.load(Ordering::Relaxed))
+    }
+
+    #[inline]
+    fn sfx_master_gain(&self) -> f32 {
+        self.sfx_master_gain.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    fn set_sfx_master_gain_db(&self, gain_db: f32) -> f32 {
+        let clamped = if gain_db.is_finite() {
+            gain_db.clamp(SFX_MASTER_MIN_DB, SFX_MASTER_MAX_DB)
+        } else {
+            0.0
+        };
+        self.sfx_master_gain
+            .store(db_to_linear(clamped), Ordering::Relaxed);
+        clamped
     }
 
     /// Lock-free peak accumulation from the real-time audio thread.
@@ -170,7 +198,9 @@ pub struct VoicepadRealtimeSource {
     effect_slots: [Option<EffectSlot>; MAX_EFFECT_VOICES],
     preview_slot: Option<PreviewSlot>,
     master_ramp: GainRamp,
+    sfx_master_ramp: GainRamp,
     ramp_len: usize,
+    sfx_ramp_len: usize,
     next_evict_cursor: usize,
 }
 
@@ -182,6 +212,7 @@ impl VoicepadRealtimeSource {
         atomics: Arc<SharedAtomics>,
     ) -> Self {
         let initial_master = atomics.master_volume();
+        let initial_sfx = atomics.sfx_master_gain();
         Self {
             cmd_cons,
             reclaim_prod,
@@ -190,7 +221,9 @@ impl VoicepadRealtimeSource {
             effect_slots: [const { None }; MAX_EFFECT_VOICES],
             preview_slot: None,
             master_ramp: GainRamp::new(initial_master),
+            sfx_master_ramp: GainRamp::new(initial_sfx),
             ramp_len: ramp_frames(TARGET_SAMPLE_RATE, RAMP_DURATION_MS),
+            sfx_ramp_len: ramp_frames(TARGET_SAMPLE_RATE, SFX_MASTER_RAMP_MS),
             next_evict_cursor: 0,
         }
     }
@@ -330,10 +363,10 @@ impl VoicepadRealtimeSource {
 
     #[inline]
     fn render_stereo_frame(&mut self) -> (f32, f32) {
-        let mut mix_l = 0.0_f32;
-        let mut mix_r = 0.0_f32;
+        let mut sfx_l = 0.0_f32;
+        let mut sfx_r = 0.0_f32;
 
-        // 1. Polyphonic SFX bus
+        // 1. Polyphonic SFX bus (Voicepad pads + DJ Mini-Dock pads)
         for slot_opt in self.effect_slots.iter_mut() {
             let mut finished = false;
             if let Some(slot) = slot_opt.as_mut() {
@@ -344,8 +377,8 @@ impl VoicepadRealtimeSource {
                     let g = slot.gain_ramp.next_value();
                     let (l, r) =
                         sample_stereo_interpolated(&slot.audio.samples, total_frames, slot.frame_pos);
-                    mix_l += l * g;
-                    mix_r += r * g;
+                    sfx_l += l * g;
+                    sfx_r += r * g;
                     slot.frame_pos += 1.0;
 
                     if slot.stopping && slot.gain_ramp.is_finished() {
@@ -363,6 +396,11 @@ impl VoicepadRealtimeSource {
                 }
             }
         }
+
+        // Apply dedicated lock-free SFX master gain (3 ms anti-click ramp, -60 dB = silence)
+        let sfx_master = self.sfx_master_ramp.next_value();
+        let mut mix_l = sfx_l * sfx_master;
+        let mut mix_r = sfx_r * sfx_master;
 
         // 2. Preview bus (Sons/Beats & MyInstants remote preview)
         let mut release_preview = false;
@@ -432,6 +470,9 @@ impl VoicepadRealtimeSource {
         self.drain_commands();
         let target_master = self.atomics.master_volume();
         self.master_ramp.set_target(target_master, self.ramp_len);
+        let target_sfx = self.atomics.sfx_master_gain();
+        self.sfx_master_ramp
+            .set_target(target_sfx, self.sfx_ramp_len);
 
         let mut peak_l = 0.0_f32;
         let mut peak_r = 0.0_f32;
@@ -545,15 +586,16 @@ pub struct AudioEngine {
 impl AudioEngine {
     pub fn new(
         _initial_volume: f32,
+        initial_sfx_gain_db: f32,
         initial_device: Option<String>,
         initial_mixer: &MixerConfig,
         initial_apo: &ApoConfig,
         initial_dj: &DjConfig,
         app: AppHandle,
     ) -> AppResult<Self> {
-        // Voicepad internal generator runs at unity (1.0); global MASTER OUT controls Master Bus A1
-        // directly so Voicepad, DJ, Apps, and Footer are 100% unified without affecting B1.
-        let atomics = Arc::new(SharedAtomics::new(1.0));
+        // Voicepad internal generator runs at unity (1.0); dedicated `sfx_master_gain` scales
+        // Voicepad & Mini-Dock effects independently of DJ Decks A and B.
+        let atomics = Arc::new(SharedAtomics::new(1.0, initial_sfx_gain_db));
         let registry = Arc::new(Mutex::new(VoiceRegistry::default()));
         let ram_cache = Arc::new(RwLock::new(HashMap::new()));
 
@@ -737,6 +779,12 @@ impl AudioEngine {
         };
         self.mixer.set_a1_master_gain_and_mute(gain_db, muted);
         (gain_db, muted)
+    }
+
+    /// Lock-free dedicated Voicepad & Mini-Dock SFX master gain (`-60 dB` = silence to `+6 dB`).
+    /// Does not affect DJ Decks A and B.
+    pub fn set_sfx_master_gain_db(&self, gain_db: f32) -> f32 {
+        self.atomics.set_sfx_master_gain_db(gain_db)
     }
 
     pub fn suspend_all_wasapi_streams(&self) {
@@ -1083,5 +1131,111 @@ impl AudioEngine {
                 });
             }
         }
+    }
+}
+
+#[cfg(test)]
+pub(crate) struct VoicepadTestController {
+    cmd_prod: HeapProd<AudioCommand>,
+    atomics: Arc<SharedAtomics>,
+    _reclaim_cons: HeapCons<Arc<DecodedAudio>>,
+    _lifecycle_cons: HeapCons<VoiceLifecycleEvent>,
+}
+
+#[cfg(test)]
+impl VoicepadTestController {
+    pub(crate) fn trigger_constant_sfx(&mut self, value: f32, frames: usize) {
+        let audio = Arc::new(DecodedAudio {
+            samples: vec![value; frames * TARGET_CHANNELS],
+            sample_rate: TARGET_SAMPLE_RATE,
+            channels: TARGET_CHANNELS,
+            duration_ms: ((frames as u64) * 1000) / u64::from(TARGET_SAMPLE_RATE),
+        });
+        let _ = self.cmd_prod.try_push(AudioCommand::TriggerEffect {
+            token: 1,
+            audio,
+            gain: 1.0,
+        });
+    }
+
+    pub(crate) fn set_sfx_gain_db(&self, db: f32) -> f32 {
+        self.atomics.set_sfx_master_gain_db(db)
+    }
+}
+
+#[cfg(test)]
+pub(crate) struct VoicepadTestHarness {
+    pub source: VoicepadRealtimeSource,
+    pub ctrl: VoicepadTestController,
+}
+
+#[cfg(test)]
+impl VoicepadTestHarness {
+    pub(crate) fn new(initial_sfx_db: f32) -> Self {
+        let atomics = Arc::new(SharedAtomics::new(1.0, initial_sfx_db));
+        let (cmd_prod, cmd_cons) = HeapRb::<AudioCommand>::new(64).split();
+        let (r_prod, r_cons) = HeapRb::<Arc<DecodedAudio>>::new(64).split();
+        let (l_prod, l_cons) = HeapRb::<VoiceLifecycleEvent>::new(64).split();
+        let source = VoicepadRealtimeSource::new(cmd_cons, r_prod, l_prod, Arc::clone(&atomics));
+        Self {
+            source,
+            ctrl: VoicepadTestController {
+                cmd_prod,
+                atomics,
+                _reclaim_cons: r_cons,
+                _lifecycle_cons: l_cons,
+            },
+        }
+    }
+
+    pub(crate) fn trigger_constant_sfx(&mut self, value: f32, frames: usize) {
+        self.ctrl.trigger_constant_sfx(value, frames);
+    }
+
+    pub(crate) fn set_sfx_gain_db(&self, db: f32) -> f32 {
+        self.ctrl.set_sfx_gain_db(db)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sfx_master_gain_ramps_smoothly_mutes_at_minus_60db_and_boosts_at_plus_6db() {
+        let mut h = VoicepadTestHarness::new(0.0);
+        h.trigger_constant_sfx(0.4, 8_192);
+
+        let mut block = [0.0_f32; 512]; // 256 stereo frames
+        h.source.render_block_48k(&mut block);
+        assert!(
+            (block[510] - 0.4).abs() < 1e-4,
+            "Expected unity 0.4 at 0.0 dB, got {}",
+            block[510]
+        );
+
+        // Mute at -60 dB -> must ramp smoothly over 3 ms (144 frames) and reach exact 0.0
+        h.set_sfx_gain_db(-60.0);
+        h.source.render_block_48k(&mut block);
+        assert!(
+            block[0] > 0.35 && block[140] < 0.25 && block[140] > 0.05,
+            "Expected smooth 3 ms anti-click ramp, got start={} mid={}",
+            block[0],
+            block[140]
+        );
+        assert!(
+            block[510].abs() < 1e-6 && block[511].abs() < 1e-6,
+            "Expected total silence at -60 dB after 3 ms ramp, got {}",
+            block[510]
+        );
+
+        // Boost to +6 dB (~1.995x -> ~0.798)
+        h.set_sfx_gain_db(6.0);
+        h.source.render_block_48k(&mut block);
+        assert!(
+            block[510] > 0.78 && block[510] < 0.82,
+            "Expected ~0.798 at +6 dB, got {}",
+            block[510]
+        );
     }
 }

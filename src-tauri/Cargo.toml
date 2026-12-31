@@ -1,6 +1,6 @@
 [package]
 name = "opensound"
-version = "0.3.2"
+version = "0.3.3"
 description = "OpenSound - Open-source low-latency Windows soundboard, mixer, and DJ studio"
 authors = ["OpenSound Contributors"]
 license = "MIT"

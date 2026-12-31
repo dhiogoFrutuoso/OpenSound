@@ -95,6 +95,11 @@ pub fn normalize_config(mut cfg: AppConfig, fallback_dir: &Path) -> AppConfig {
     } else {
         cfg.master_volume = cfg.master_volume.clamp(0.0, 1.5);
     }
+    if !cfg.sfx_master_gain_db.is_finite() {
+        cfg.sfx_master_gain_db = 0.0;
+    } else {
+        cfg.sfx_master_gain_db = cfg.sfx_master_gain_db.clamp(-60.0, 6.0);
+    }
     if let Some(dev) = &cfg.output_device {
         if dev.trim().is_empty() {
             cfg.output_device = None;
@@ -124,6 +129,7 @@ pub fn load_or_init_config() -> AppResult<AppConfig> {
     let cfg = AppConfig {
         library_dir: fallback_dir.to_string_lossy().to_string(),
         master_volume: 1.0,
+        sfx_master_gain_db: 0.0,
         output_device: None,
         mixer: MixerConfig::default(),
         apo: ApoConfig::default(),
@@ -482,6 +488,7 @@ mod tests {
         let raw = AppConfig {
             library_dir: "   ".to_string(),
             master_volume: 4.5,
+            sfx_master_gain_db: 18.0,
             output_device: Some("  ".to_string()),
             mixer: MixerConfig::default(),
             apo: ApoConfig::default(),
@@ -494,6 +501,7 @@ mod tests {
             fallback.to_string_lossy().to_string()
         );
         assert_eq!(normalized.master_volume, 1.5);
+        assert_eq!(normalized.sfx_master_gain_db, 6.0);
         assert_eq!(normalized.output_device, None);
     }
 

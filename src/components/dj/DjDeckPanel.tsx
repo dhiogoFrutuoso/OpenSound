@@ -6,6 +6,7 @@ import {
   Lock,
   Pause,
   Play,
+  Radio,
   RotateCcw,
   Scissors,
   Sparkles,
@@ -55,6 +56,8 @@ export interface DeckUiState {
   slipEnabled: boolean;
   keyLock: boolean;
   cueEnabled: boolean;
+  phoneEnabled: boolean;
+  callEnabled: boolean;
   loopBeats: number | null;
   activeRoll: number | null;
   beatCut: boolean;
@@ -69,6 +72,7 @@ interface DjDeckPanelProps {
   loading: boolean;
   uiState: DeckUiState;
   brakeSpeed: VinylBrakeSpeed;
+  scratchSensitivity: number;
   keyboardMode: boolean;
   cueKeyLabels: [string, string, string, string];
   onUpdateUi: (patch: Partial<DeckUiState>) => void;
@@ -83,6 +87,7 @@ export const DjDeckPanel: React.FC<DjDeckPanelProps> = React.memo(
     loading,
     uiState,
     brakeSpeed,
+    scratchSensitivity,
     keyboardMode,
     cueKeyLabels,
     onUpdateUi,
@@ -99,6 +104,67 @@ export const DjDeckPanel: React.FC<DjDeckPanelProps> = React.memo(
     const [pitchRange, setPitchRange] = useState<8 | 16 | 50>(16);
     const [dragOver, setDragOver] = useState(false);
     const tapTimesRef = useRef<number[]>([]);
+    const prevRoutingRef = useRef<{
+      phoneEnabled: boolean;
+      callEnabled: boolean;
+    }>({ phoneEnabled: true, callEnabled: true });
+
+    const isPhoneOnly = uiState.phoneEnabled && !uiState.callEnabled;
+
+    const applyRouting = useCallback(
+      (phoneEnabled: boolean, callEnabled: boolean) => {
+        onUpdateUi({
+          phoneEnabled,
+          callEnabled,
+          cueEnabled: phoneEnabled && !callEnabled,
+        });
+        void tauriApi.djSetDeckParams({ deck, phoneEnabled, callEnabled });
+      },
+      [deck, onUpdateUi]
+    );
+
+    const handleTogglePhone = useCallback(() => {
+      applyRouting(!uiState.phoneEnabled, uiState.callEnabled);
+    }, [uiState.phoneEnabled, uiState.callEnabled, applyRouting]);
+
+    const handleToggleCall = useCallback(() => {
+      applyRouting(uiState.phoneEnabled, !uiState.callEnabled);
+    }, [uiState.phoneEnabled, uiState.callEnabled, applyRouting]);
+
+    const handleTogglePhoneOnly = useCallback(() => {
+      if (isPhoneOnly) {
+        const restore = prevRoutingRef.current;
+        const nextPhone = restore.phoneEnabled;
+        const nextCall = restore.callEnabled || (!restore.phoneEnabled && !restore.callEnabled);
+        applyRouting(nextPhone, nextCall);
+      } else {
+        prevRoutingRef.current = {
+          phoneEnabled: uiState.phoneEnabled,
+          callEnabled: uiState.callEnabled,
+        };
+        applyRouting(true, false);
+      }
+    }, [isPhoneOnly, uiState.phoneEnabled, uiState.callEnabled, applyRouting]);
+
+    const routingStatus = uiState.phoneEnabled
+      ? uiState.callEnabled
+        ? {
+            label: "NO AR + FONE",
+            cls: "bg-signal-green/15 border-signal-green/50 text-signal-green",
+          }
+        : {
+            label: "ISOLADO NO FONE",
+            cls: "bg-signal-blue/20 border-signal-blue text-signal-blue",
+          }
+      : uiState.callEnabled
+        ? {
+            label: "SÓ NA CALL",
+            cls: "bg-signal-amber/20 border-signal-amber text-signal-amber",
+          }
+        : {
+            label: "SILENCIADO",
+            cls: "bg-well border-chassis-700 text-ink-muted",
+          };
 
     const brakeDurationMs =
       brakeSpeed === "short" ? 260 : brakeSpeed === "long" ? 1450 : 680;
@@ -254,7 +320,7 @@ export const DjDeckPanel: React.FC<DjDeckPanelProps> = React.memo(
                 onUpdateUi({ keyLock: next });
                 void tauriApi.djSetDeckParams({ deck, keyLock: next });
               }}
-              title="Key Lock (WSOLA Pure Rust): preserva o tom ao alterar a velocidade"
+              title="Key Lock (WSOLA Pure Rust): preserva o tom ao alterar a velocidade (desativa automaticamente durante Scratch)"
               className={`px-1.5 py-0.5 rounded-[2px] border text-[9.5px] font-mono font-semibold flex items-center gap-0.5 transition-colors duration-75 ${
                 uiState.keyLock
                   ? `${accentBg} ${accentBorder} ${accentText}`
@@ -263,25 +329,6 @@ export const DjDeckPanel: React.FC<DjDeckPanelProps> = React.memo(
             >
               <Lock className="w-2.5 h-2.5" />
               <span>KEY</span>
-            </button>
-
-            <button
-              type="button"
-              aria-pressed={uiState.cueEnabled}
-              onClick={() => {
-                const next = !uiState.cueEnabled;
-                onUpdateUi({ cueEnabled: next });
-                void tauriApi.djSetDeckParams({ deck, cueEnabled: next });
-              }}
-              title="Pré-escuta CUE / PFL exclusiva no fone (nunca vaza para B1/B2)"
-              className={`px-1.5 py-0.5 rounded-[2px] border text-[9.5px] font-mono font-semibold flex items-center gap-0.5 transition-colors duration-75 ${
-                uiState.cueEnabled
-                  ? "bg-signal-amber text-chassis-950 border-signal-amber"
-                  : "bg-well border-chassis-700 text-ink-muted hover:text-ink-secondary"
-              }`}
-            >
-              <Headphones className="w-2.5 h-2.5" />
-              <span>CUE</span>
             </button>
 
             {loaded && (
@@ -295,6 +342,91 @@ export const DjDeckPanel: React.FC<DjDeckPanelProps> = React.memo(
               </button>
             )}
           </div>
+        </div>
+
+        {/* Independent Dual-Bus Routing Bar (FONE A1 / CALL B1-B2 / SÓ FONE PFL) */}
+        <div className="px-2.5 py-1 border-b border-chassis-700 bg-chassis-900/95 flex items-center justify-between gap-2">
+          <div className="flex items-center gap-1">
+            <button
+              type="button"
+              aria-pressed={uiState.phoneEnabled}
+              onPointerDown={(e) => {
+                if (e.button !== 0) return;
+                e.preventDefault();
+                handleTogglePhone();
+              }}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" || e.key === " ") {
+                  e.preventDefault();
+                  handleTogglePhone();
+                }
+              }}
+              title="FONE (A1): liga/desliga o som deste deck nos seus ouvidos"
+              className={`px-2 py-0.5 rounded-[2px] border text-[9.5px] font-mono font-bold flex items-center gap-1 select-none transition-colors duration-75 ${
+                uiState.phoneEnabled
+                  ? "bg-signal-blue/20 border-signal-blue text-signal-blue"
+                  : "bg-well border-chassis-700 text-ink-muted hover:text-ink-secondary"
+              }`}
+            >
+              <Headphones className="w-3 h-3" />
+              <span>FONE</span>
+            </button>
+
+            <button
+              type="button"
+              aria-pressed={uiState.callEnabled}
+              onPointerDown={(e) => {
+                if (e.button !== 0) return;
+                e.preventDefault();
+                handleToggleCall();
+              }}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" || e.key === " ") {
+                  e.preventDefault();
+                  handleToggleCall();
+                }
+              }}
+              title="CALL / NO AR (B1/B2): liga/desliga o envio deste deck para a call e o mixador"
+              className={`px-2 py-0.5 rounded-[2px] border text-[9.5px] font-mono font-bold flex items-center gap-1 select-none transition-colors duration-75 ${
+                uiState.callEnabled
+                  ? "bg-signal-green/20 border-signal-green text-signal-green"
+                  : "bg-well border-chassis-700 text-ink-muted hover:text-ink-secondary"
+              }`}
+            >
+              <Radio className="w-3 h-3" />
+              <span>CALL</span>
+            </button>
+
+            <button
+              type="button"
+              aria-pressed={isPhoneOnly}
+              onPointerDown={(e) => {
+                if (e.button !== 0) return;
+                e.preventDefault();
+                handleTogglePhoneOnly();
+              }}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" || e.key === " ") {
+                  e.preventDefault();
+                  handleTogglePhoneOnly();
+                }
+              }}
+              title="Pré-escuta isolada (1 clique): ativa FONE = ON e CALL = OFF em modo PFL (ouve mesmo com Crossfader no outro deck). Clique novamente para restaurar."
+              className={`px-2 py-0.5 rounded-[2px] border text-[9.5px] font-mono font-bold select-none transition-colors duration-75 ${
+                isPhoneOnly
+                  ? "bg-signal-blue text-chassis-950 border-signal-blue"
+                  : "bg-chassis-800 border-chassis-600 text-ink-secondary hover:text-signal-blue hover:border-signal-blue/60"
+              }`}
+            >
+              SÓ FONE
+            </button>
+          </div>
+
+          <span
+            className={`px-1.5 py-0.5 rounded-[2px] border text-[8.5px] font-mono font-bold tracking-[0.06em] shrink-0 ${routingStatus.cls}`}
+          >
+            {routingStatus.label}
+          </span>
         </div>
 
         {/* Main Deck Body */}
@@ -463,14 +595,19 @@ export const DjDeckPanel: React.FC<DjDeckPanelProps> = React.memo(
               </div>
             </div>
 
-            {/* Interactive 60 FPS Vinyl Jog Wheel */}
+            {/* Interactive 60 FPS Vinyl Jog Wheel (33 1/3 RPM Spring-Damper Physics) */}
             <div className="flex flex-col items-center justify-center">
               <DjJogWheelCanvas
                 deck={deck}
                 accentColor={accentColor}
                 size={132}
-                onJogTouch={(active) => void tauriApi.djJogTouch(deck, active)}
-                onJogVelocity={(vel) => void tauriApi.djJogVelocity(deck, vel)}
+                scratchSensitivity={scratchSensitivity}
+                onPlatterTouch={(active) =>
+                  void tauriApi.djPlatterTouch(deck, active)
+                }
+                onPlatterDelta={(deltaSamples) =>
+                  void tauriApi.djPlatterDelta(deck, deltaSamples)
+                }
                 onJogNudge={(delta) => void tauriApi.djJogNudge(deck, delta)}
               />
             </div>

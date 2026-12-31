@@ -446,15 +446,15 @@ export const DjCenterMixer: React.FC<DjCenterMixerProps> = React.memo(
             </div>
           </div>
 
-          {/* Isolated PFL / CUE Headphone Bus */}
+          {/* Isolated DJ Phone Monitor Bus (`dj_phone_bus`) */}
           <div className="rounded-[3px] bg-chassis-950 border border-chassis-700 p-2 space-y-1.5">
             <div className="flex items-center justify-between">
-              <span className="flex items-center gap-1 text-[9px] font-mono uppercase tracking-[0.08em] text-signal-amber font-semibold">
+              <span className="flex items-center gap-1 text-[9px] font-mono uppercase tracking-[0.08em] text-signal-blue font-semibold">
                 <Headphones className="w-2.5 h-2.5" />
-                CUE FONE (ISOLADO)
+                MONITOR FONE (DJ)
               </span>
               <span className="text-[8px] font-mono text-signal-green">
-                ZERO VAZAMENTO B1/B2
+                ISOLADO DE B1/B2
               </span>
             </div>
 

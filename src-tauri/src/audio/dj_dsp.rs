@@ -32,26 +32,32 @@ pub fn sample_hermite_stereo(samples: &[f32], total_frames: usize, pos: f64) -> 
     let i0 = (i1 - 1).clamp(0, max_idx);
     let i2 = (i1 + 1).clamp(0, max_idx);
     let i3 = (i1 + 2).clamp(0, max_idx);
-    let t = (pos - floor_pos).clamp(0.0, 1.0) as f32;
+    let t = (pos - floor_pos).clamp(0.0, 1.0);
 
     let b0 = (i0 as usize) * TARGET_CHANNELS;
     let b1 = (i1 as usize) * TARGET_CHANNELS;
     let b2 = (i2 as usize) * TARGET_CHANNELS;
     let b3 = (i3 as usize) * TARGET_CHANNELS;
 
-    let l = hermite_4pt(samples[b0], samples[b1], samples[b2], samples[b3], t);
-    let r = hermite_4pt(
-        samples[b0 + 1],
-        samples[b1 + 1],
-        samples[b2 + 1],
-        samples[b3 + 1],
+    let l = hermite_4pt(
+        f64::from(samples[b0]),
+        f64::from(samples[b1]),
+        f64::from(samples[b2]),
+        f64::from(samples[b3]),
         t,
     );
-    (l, r)
+    let r = hermite_4pt(
+        f64::from(samples[b0 + 1]),
+        f64::from(samples[b1 + 1]),
+        f64::from(samples[b2 + 1]),
+        f64::from(samples[b3 + 1]),
+        t,
+    );
+    (l as f32, r as f32)
 }
 
 #[inline]
-fn hermite_4pt(y0: f32, y1: f32, y2: f32, y3: f32, t: f32) -> f32 {
+fn hermite_4pt(y0: f64, y1: f64, y2: f64, y3: f64, t: f64) -> f64 {
     let c0 = y1;
     let c1 = 0.5 * (y2 - y0);
     let c2 = y0 - 2.5 * y1 + 2.0 * y2 - 0.5 * y3;
@@ -495,6 +501,68 @@ impl DjBipolarFilter {
         }
 
         self.filter.process(l, r)
+    }
+}
+
+/// Dynamic 2-pole Butterworth anti-aliasing low-pass filter for high-speed vinyl scratches.
+/// When `|velocity| > 1.4`, smoothly sets cutoff to `min(19_000.0, 20_000.0 / |velocity|)` Hz
+/// to eliminate metallic aliasing during fast "wiki-wiki" scratch pulls.
+pub struct ScratchAntiAliasFilter {
+    sample_rate: f32,
+    biquad: StereoBiquad,
+    smoothed_cutoff: f32,
+    last_calc_cutoff: f32,
+    active: bool,
+}
+
+impl ScratchAntiAliasFilter {
+    const BYPASS_FREQ_HZ: f32 = 21_500.0;
+    const ENGAGE_SPEED_THRESHOLD: f32 = 1.4;
+
+    pub fn new(sample_rate: u32) -> Self {
+        Self {
+            sample_rate: sample_rate as f32,
+            biquad: StereoBiquad::identity(),
+            smoothed_cutoff: Self::BYPASS_FREQ_HZ,
+            last_calc_cutoff: Self::BYPASS_FREQ_HZ,
+            active: false,
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.biquad.reset();
+        self.smoothed_cutoff = Self::BYPASS_FREQ_HZ;
+        self.last_calc_cutoff = Self::BYPASS_FREQ_HZ;
+        self.active = false;
+    }
+
+    #[inline]
+    pub fn process(&mut self, l: f32, r: f32, abs_velocity: f32) -> (f32, f32) {
+        let target_cutoff = if abs_velocity > Self::ENGAGE_SPEED_THRESHOLD {
+            (20_000.0 / abs_velocity).clamp(1_200.0, 19_000.0)
+        } else {
+            Self::BYPASS_FREQ_HZ
+        };
+
+        // ~1.4 ms smoothing so fast flicks filter immediately without clicks
+        self.smoothed_cutoff += 0.015 * (target_cutoff - self.smoothed_cutoff);
+
+        if self.smoothed_cutoff >= 20_800.0 && abs_velocity <= Self::ENGAGE_SPEED_THRESHOLD {
+            if self.active {
+                self.biquad.reset();
+                self.active = false;
+                self.last_calc_cutoff = Self::BYPASS_FREQ_HZ;
+            }
+            return (l, r);
+        }
+
+        self.active = true;
+        if (self.smoothed_cutoff - self.last_calc_cutoff).abs() > 60.0 {
+            let fc = self.smoothed_cutoff.clamp(1_200.0, 19_000.0);
+            self.biquad.set_lowpass(self.sample_rate, fc, FRAC_1_SQRT_2);
+            self.last_calc_cutoff = self.smoothed_cutoff;
+        }
+        self.biquad.process(l, r)
     }
 }
 

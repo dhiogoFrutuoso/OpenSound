@@ -37,6 +37,8 @@ const DEFAULT_DECK_UI = (): DeckUiState => ({
   slipEnabled: false,
   keyLock: false,
   cueEnabled: false,
+  phoneEnabled: true,
+  callEnabled: true,
   loopBeats: null,
   activeRoll: null,
   beatCut: false,
@@ -44,6 +46,8 @@ const DEFAULT_DECK_UI = (): DeckUiState => ({
   brake: false,
   echoOut: false,
 });
+
+const SCRATCH_SENSITIVITY_STEPS = [0.5, 1.0, 1.5, 2.0] as const;
 
 const DEFAULT_CHANNEL = (): DeckMixerChannelState => ({
   gainDb: 0,
@@ -82,8 +86,10 @@ const MIDI_LEARN_ACTIONS: Array<{ id: string; label: string }> = [
   { id: "deckB.brake", label: "Deck B · Vinyl Brake" },
   { id: "deckA.reverse", label: "Deck A · Reverse" },
   { id: "deckB.reverse", label: "Deck B · Reverse" },
-  { id: "deckA.cueHeadphone", label: "Deck A · CUE Fone" },
-  { id: "deckB.cueHeadphone", label: "Deck B · CUE Fone" },
+  { id: "deckA.phone", label: "Deck A · Fone (A1)" },
+  { id: "deckB.phone", label: "Deck B · Fone (A1)" },
+  { id: "deckA.call", label: "Deck A · Call / No Ar (B1/B2)" },
+  { id: "deckB.call", label: "Deck B · Call / No Ar (B1/B2)" },
   { id: "deckA.cue.0", label: "Deck A · Hot Cue 1" },
   { id: "deckA.cue.1", label: "Deck A · Hot Cue 2" },
   { id: "deckB.cue.0", label: "Deck B · Hot Cue 1" },
@@ -195,6 +201,10 @@ export const DjPanelTab: React.FC = () => {
         if (
           prev.A.playing === a.playing &&
           prev.B.playing === b.playing &&
+          prev.A.phoneEnabled === a.phoneEnabled &&
+          prev.B.phoneEnabled === b.phoneEnabled &&
+          prev.A.callEnabled === a.callEnabled &&
+          prev.B.callEnabled === b.callEnabled &&
           Math.abs(prev.A.pitchPercent - a.pitchPercent) < 0.05 &&
           Math.abs(prev.B.pitchPercent - b.pitchPercent) < 0.05
         ) {
@@ -204,11 +214,17 @@ export const DjPanelTab: React.FC = () => {
           A: {
             ...prev.A,
             playing: a.playing,
+            phoneEnabled: a.phoneEnabled,
+            callEnabled: a.callEnabled,
+            cueEnabled: a.phoneEnabled && !a.callEnabled,
             pitchPercent: Number(a.pitchPercent.toFixed(1)),
           },
           B: {
             ...prev.B,
             playing: b.playing,
+            phoneEnabled: b.phoneEnabled,
+            callEnabled: b.callEnabled,
+            cueEnabled: b.phoneEnabled && !b.callEnabled,
             pitchPercent: Number(b.pitchPercent.toFixed(1)),
           },
         };
@@ -348,6 +364,7 @@ export const DjPanelTab: React.FC = () => {
   }, []);
 
   const brakeSpeed: VinylBrakeSpeed = djConfig?.brakeSpeed ?? "medium";
+  const scratchSensitivity = djConfig?.scratchSensitivity ?? 1.0;
   const brakeDurationMs =
     brakeSpeed === "short" ? 260 : brakeSpeed === "long" ? 1450 : 680;
   const keyboardMode = djConfig?.keyboardModeEnabled ?? false;
@@ -569,6 +586,33 @@ export const DjPanelTab: React.FC = () => {
             PAINEL DJ · BATALHA DE RIMA &amp; PERFORMANCE AO VIVO
           </span>
 
+          {/* Scratch Sensitivity Selector (0.5x .. 2.0x) */}
+          <div className="hidden lg:flex items-center gap-1 bg-well border border-chassis-700 rounded-[2px] px-1.5 py-0.5 text-[9.5px] font-mono tabular-nums">
+            <span className="text-ink-muted mr-0.5">SCRATCH:</span>
+            {SCRATCH_SENSITIVITY_STEPS.map((sens) => (
+              <button
+                key={sens}
+                type="button"
+                onClick={() => {
+                  if (djConfig) {
+                    void updateDjConfig({
+                      ...djConfig,
+                      scratchSensitivity: sens,
+                    });
+                  }
+                }}
+                title={`Sensibilidade do Scratch no prato vinil (${sens.toFixed(1)}x)`}
+                className={`px-1 rounded-[1px] ${
+                  Math.abs(scratchSensitivity - sens) < 0.05
+                    ? "bg-chassis-800 text-signal-blue font-bold"
+                    : "text-ink-muted hover:text-ink-primary"
+                }`}
+              >
+                {sens.toFixed(1)}x
+              </button>
+            ))}
+          </div>
+
           {/* Vinyl Brake Speed Selector */}
           <div className="hidden xl:flex items-center gap-1 bg-well border border-chassis-700 rounded-[2px] px-1.5 py-0.5 text-[9.5px] font-mono">
             <span className="text-ink-muted mr-0.5">BRAKE:</span>
@@ -666,6 +710,7 @@ export const DjPanelTab: React.FC = () => {
           loading={djLoadingDeck.A}
           uiState={deckUi.A}
           brakeSpeed={brakeSpeed}
+          scratchSensitivity={scratchSensitivity}
           keyboardMode={keyboardMode}
           cueKeyLabels={deckACueLabels}
           onUpdateUi={(patch) => updateDeckUi("A", patch)}
@@ -698,6 +743,7 @@ export const DjPanelTab: React.FC = () => {
           loading={djLoadingDeck.B}
           uiState={deckUi.B}
           brakeSpeed={brakeSpeed}
+          scratchSensitivity={scratchSensitivity}
           keyboardMode={keyboardMode}
           cueKeyLabels={deckBCueLabels}
           onUpdateUi={(patch) => updateDeckUi("B", patch)}

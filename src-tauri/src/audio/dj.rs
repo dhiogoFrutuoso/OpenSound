@@ -10,18 +10,29 @@ use tauri::ipc::Channel;
 use crate::audio::decoder::DecodedAudio;
 use crate::audio::dj_dsp::{
     crossfader_gains, sample_hermite_stereo, DjBipolarFilter, DjFxRack, DjThreeBandIsolator,
-    WsolaKeyLock,
+    ScratchAntiAliasFilter, WsolaKeyLock,
 };
-use crate::audio::dsp::{db_to_linear, ramp_frames, soft_limit, GainRamp, TARGET_CHANNELS, TARGET_SAMPLE_RATE};
+use crate::audio::dsp::{
+    db_to_linear, ramp_frames, soft_limit, GainRamp, TARGET_CHANNELS, TARGET_SAMPLE_RATE,
+};
 use crate::error::{AppError, AppResult};
 use crate::models::{
     CrossfaderCurve, DeckId, DjConfig, DjDeckTelemetry, DjFxTarget, DjFxType, DjTelemetryFrame,
 };
 
-const DJ_CMD_CAPACITY: usize = 256;
+const DJ_CMD_CAPACITY: usize = 512;
 const XFADE_FRAMES: usize = 144; // 3.0 ms anti-click micro-crossfade @ 48 kHz
+const ROUTING_RAMP_MS: f32 = 3.0; // 3.0 ms anti-click ramp for FONE / CALL / PFL switching
 const BEAT_CUT_RAMP_MS: f32 = 2.0; // 2.0 ms crisp anti-click transform cut
-const PLATTER_RAD_PER_SEC_NOMINAL: f32 = TAU * (33.3333 / 60.0); // Authentic 33 1/3 RPM vinyl
+const PLATTER_RAD_PER_SEC_NOMINAL: f32 = TAU * (33.3333 / 60.0); // Authentic 33 1/3 RPM vinyl (1 rev = 1.8 s)
+
+// Turntable Spring-Damper Scratch Physics (48 kHz, critically damped zeta ≈ 0.72)
+const SCRATCH_TRACKING_SAMPLES: f64 = 600.0; // 12.5 ms tracking horizon @ 48 kHz
+const SCRATCH_MAX_VELOCITY: f64 = 8.0; // Clamp desired scratch velocity in [-8.0, +8.0]
+const SCRATCH_VEL_SMOOTH_TAU_SECS: f64 = 0.006; // 6.0 ms 1-pole velocity smoothing
+const SCRATCH_DEADZONE_VEL: f64 = 0.03; // Stop-on-hand silence deadzone threshold
+const SCRATCH_DEADZONE_RAMP_MS: f32 = 4.0; // 4.0 ms fade to/from silence on stationary platter
+const SLIPMAT_RELEASE_TAU_SECS: f64 = 0.015; // ~40 ms natural slipmat spin-up / spin-down
 
 /// Lock-free commands dispatched from Tauri/MIDI/Keyboard into the real-time DJ audio engine.
 pub enum DjRtCommand {
@@ -48,6 +59,14 @@ pub enum DjRtCommand {
     SetBaseBpm {
         deck: DeckId,
         bpm: f32,
+    },
+    PlatterTouch {
+        deck: DeckId,
+        active: bool,
+    },
+    PlatterDelta {
+        deck: DeckId,
+        delta_samples: f64,
     },
     JogTouch {
         deck: DeckId,
@@ -128,10 +147,13 @@ pub struct DeckAtomicState {
     pub slip_enabled: AtomicBool,
     pub key_lock: AtomicBool,
     pub cue_enabled: AtomicBool,
+    pub phone_enabled: AtomicBool,
+    pub call_enabled: AtomicBool,
 
     // Live telemetry (RT -> 60 FPS Channel)
     pub loaded: AtomicBool,
     pub playing: AtomicBool,
+    pub platter_touched: AtomicBool,
     pub position_ms: AtomicU64,
     pub slip_position_ms: AtomicU64,
     pub duration_ms: AtomicU64,
@@ -167,8 +189,11 @@ impl DeckAtomicState {
             slip_enabled: AtomicBool::new(false),
             key_lock: AtomicBool::new(false),
             cue_enabled: AtomicBool::new(false),
+            phone_enabled: AtomicBool::new(true),
+            call_enabled: AtomicBool::new(true),
             loaded: AtomicBool::new(false),
             playing: AtomicBool::new(false),
+            platter_touched: AtomicBool::new(false),
             position_ms: AtomicU64::new(0),
             slip_position_ms: AtomicU64::new(0),
             duration_ms: AtomicU64::new(0),
@@ -191,6 +216,8 @@ impl DeckAtomicState {
     }
 
     fn take_telemetry(&self) -> DjDeckTelemetry {
+        let phone_enabled = self.phone_enabled.load(Ordering::Relaxed);
+        let call_enabled = self.call_enabled.load(Ordering::Relaxed);
         DjDeckTelemetry {
             loaded: self.loaded.load(Ordering::Relaxed),
             playing: self.playing.load(Ordering::Relaxed),
@@ -205,7 +232,10 @@ impl DeckAtomicState {
             slip_enabled: self.slip_enabled.load(Ordering::Relaxed),
             slip_active: self.slip_active.load(Ordering::Relaxed),
             key_lock: self.key_lock.load(Ordering::Relaxed),
-            cue_enabled: self.cue_enabled.load(Ordering::Relaxed),
+            cue_enabled: phone_enabled && !call_enabled,
+            phone_enabled,
+            call_enabled,
+            platter_touched: self.platter_touched.load(Ordering::Relaxed),
             loop_active: self.loop_active.load(Ordering::Relaxed),
             loop_start_ms: self.loop_start_ms.load(Ordering::Relaxed),
             loop_end_ms: self.loop_end_ms.load(Ordering::Relaxed),
@@ -282,9 +312,17 @@ struct RealtimeDeck {
     slip_playhead: f64,
     platter_angle: f32,
 
-    // Vinyl physics
-    jog_touched: bool,
-    jog_velocity: f32,
+    // Authentic turntable spring-damper vinyl physics
+    platter_touched: bool,
+    scratch_target_pos: f64,
+    current_velocity: f64,
+    scratch_releasing: bool,
+    vel_smooth_coeff: f64,
+    slipmat_release_coeff: f64,
+    scratch_deadzone_ramp: GainRamp,
+    deadzone_ramp_len: usize,
+    scratch_aa: ScratchAntiAliasFilter,
+
     nudge_offset: f32,
     backspin_active: bool,
     backspin_velocity: f32,
@@ -311,10 +349,9 @@ struct RealtimeDeck {
     xfade_from_pos: f64,
     xfade_remaining: usize,
 
-    // Smooth gain ramps & per-deck DSP
+    // Smooth gain ramps & per-deck DSP (pre-fader output so PFL ignores fader & crossfader)
     transport_ramp: GainRamp,
     cut_ramp: GainRamp,
-    channel_gain_ramp: GainRamp,
     eq: DjThreeBandIsolator,
     filter: DjBipolarFilter,
     wsola: WsolaKeyLock,
@@ -324,6 +361,9 @@ struct RealtimeDeck {
 
 impl RealtimeDeck {
     fn new() -> Self {
+        let sr = f64::from(TARGET_SAMPLE_RATE);
+        let vel_smooth_coeff = 1.0 - (-1.0 / (SCRATCH_VEL_SMOOTH_TAU_SECS * sr)).exp();
+        let slipmat_release_coeff = 1.0 - (-1.0 / (SLIPMAT_RELEASE_TAU_SECS * sr)).exp();
         Self {
             audio: None,
             base_bpm: 120.0,
@@ -331,8 +371,15 @@ impl RealtimeDeck {
             playhead: 0.0,
             slip_playhead: 0.0,
             platter_angle: 0.0,
-            jog_touched: false,
-            jog_velocity: 0.0,
+            platter_touched: false,
+            scratch_target_pos: 0.0,
+            current_velocity: 0.0,
+            scratch_releasing: false,
+            vel_smooth_coeff,
+            slipmat_release_coeff,
+            scratch_deadzone_ramp: GainRamp::new(1.0),
+            deadzone_ramp_len: ramp_frames(TARGET_SAMPLE_RATE, SCRATCH_DEADZONE_RAMP_MS),
+            scratch_aa: ScratchAntiAliasFilter::new(TARGET_SAMPLE_RATE),
             nudge_offset: 0.0,
             backspin_active: false,
             backspin_velocity: 0.0,
@@ -354,7 +401,6 @@ impl RealtimeDeck {
             xfade_remaining: 0,
             transport_ramp: GainRamp::new(0.0),
             cut_ramp: GainRamp::new(1.0),
-            channel_gain_ramp: GainRamp::new(1.0),
             eq: DjThreeBandIsolator::new(TARGET_SAMPLE_RATE),
             filter: DjBipolarFilter::new(TARGET_SAMPLE_RATE),
             wsola: WsolaKeyLock::new(),
@@ -371,12 +417,45 @@ impl RealtimeDeck {
 
     #[inline]
     fn is_slip_diverged(&self) -> bool {
-        self.jog_touched
+        self.platter_touched
             || self.roll_active
             || self.loop_active
             || self.reverse_active
             || self.backspin_active
             || self.brake_active
+    }
+
+    #[inline]
+    fn handle_platter_touch(&mut self, active: bool, slip_enabled: bool) {
+        if active {
+            self.platter_touched = true;
+            self.scratch_releasing = false;
+            self.scratch_target_pos = self.playhead;
+            self.backspin_active = false;
+            self.backspin_velocity = 0.0;
+            self.brake_active = false;
+            self.wsola.reset();
+        } else if self.platter_touched {
+            self.platter_touched = false;
+            self.scratch_releasing = true;
+            self.wsola.reset();
+            self.snap_back_to_slip_if_enabled(slip_enabled);
+        }
+    }
+
+    #[inline]
+    fn handle_platter_delta(&mut self, delta_samples: f64) {
+        if !delta_samples.is_finite() {
+            return;
+        }
+        let Some(ref audio) = self.audio else {
+            return;
+        };
+        let max_f = audio.frame_count().saturating_sub(1) as f64;
+        if !self.platter_touched {
+            self.scratch_target_pos = self.playhead;
+        }
+        self.scratch_target_pos = (self.scratch_target_pos + delta_samples).clamp(0.0, max_f);
     }
 
     #[inline]
@@ -389,6 +468,7 @@ impl RealtimeDeck {
         self.xfade_from_pos = self.playhead;
         self.xfade_remaining = XFADE_FRAMES;
         self.playhead = clamped;
+        self.scratch_target_pos = clamped;
         self.wsola.reset();
     }
 
@@ -401,6 +481,9 @@ impl RealtimeDeck {
         }
     }
 
+    /// Renders pre-fader stereo audio for this deck (post-EQ, post-Filter, with turntable physics).
+    /// Channel fader gain & crossfader are applied downstream so PFL ("Só Fone") can cleanly monitor
+    /// this deck even when the channel fader or crossfader is completely closed.
     fn render_block(
         &mut self,
         out_block: &mut [f32],
@@ -410,6 +493,7 @@ impl RealtimeDeck {
             out_block.fill(0.0);
             atomics.loaded.store(false, Ordering::Relaxed);
             atomics.playing.store(false, Ordering::Relaxed);
+            atomics.platter_touched.store(false, Ordering::Relaxed);
             atomics.speed.store(0.0, Ordering::Relaxed);
             return (0.0, 0.0);
         };
@@ -435,8 +519,6 @@ impl RealtimeDeck {
             atomics.kill_high.load(Ordering::Relaxed),
         );
 
-        let chan_gain = db_to_linear(atomics.gain_db.load(Ordering::Relaxed).clamp(-60.0, 12.0));
-        self.channel_gain_ramp.set_target(chan_gain, self.ramp_len);
         self.cut_ramp.set_target(
             if self.beat_cut_active { 0.0 } else { 1.0 },
             self.cut_ramp_len,
@@ -446,7 +528,8 @@ impl RealtimeDeck {
             self.ramp_len * 3,
         );
 
-        let active_motion = self.playing || self.jog_touched || self.backspin_active;
+        let active_motion =
+            self.playing || self.platter_touched || self.scratch_releasing || self.backspin_active;
         self.transport_ramp
             .set_target(if active_motion { 1.0 } else { 0.0 }, self.ramp_len);
 
@@ -455,14 +538,40 @@ impl RealtimeDeck {
         let mut last_speed = 0.0_f32;
 
         for frame in out_block.as_chunks_mut::<TARGET_CHANNELS>().0 {
-            // Compute instantaneous playback speed (turntable physics)
-            let speed: f32 = if self.jog_touched {
-                // Direct scratch control with gentle decay toward 0 when finger stops moving
-                let v = self.jog_velocity;
-                self.jog_velocity *= 0.992;
-                v
+            // Nominal target playback speed when platter is free
+            let target_play_vel = if self.playing {
+                self.nudge_offset *= 0.9992;
+                let base_dir = if self.reverse_active { -1.0_f64 } else { 1.0_f64 };
+                base_dir * f64::from((pitch_ratio + self.nudge_offset).clamp(0.4, 1.6))
+            } else {
+                0.0_f64
+            };
+
+            let is_vinyl_override = self.platter_touched
+                || self.scratch_releasing
+                || self.backspin_active
+                || self.brake_active;
+
+            // Compute instantaneous turntable velocity (continuous & click-free)
+            let speed: f64 = if self.platter_touched {
+                // Spring-damper controller tracking `scratch_target_pos` (NEVER teleports playhead)
+                let error = self.scratch_target_pos - self.playhead;
+                let desired_vel = (error / SCRATCH_TRACKING_SAMPLES)
+                    .clamp(-SCRATCH_MAX_VELOCITY, SCRATCH_MAX_VELOCITY);
+                self.current_velocity +=
+                    (desired_vel - self.current_velocity) * self.vel_smooth_coeff;
+                self.current_velocity
+            } else if self.scratch_releasing {
+                // Slipmat spin-up back to target_play_vel (~40 ms) or smooth spin-down to 0.0
+                self.current_velocity +=
+                    (target_play_vel - self.current_velocity) * self.slipmat_release_coeff;
+                if (self.current_velocity - target_play_vel).abs() < 0.005 {
+                    self.current_velocity = target_play_vel;
+                    self.scratch_releasing = false;
+                }
+                self.current_velocity
             } else if self.backspin_active {
-                let v = self.backspin_velocity;
+                let v = f64::from(self.backspin_velocity);
                 self.backspin_velocity *= 0.99993; // Natural heavy-platter friction curve (~0.7s)
                 if self.backspin_velocity.abs() < 0.25 {
                     self.backspin_active = false;
@@ -472,22 +581,21 @@ impl RealtimeDeck {
                         self.jump_with_xfade(target);
                     }
                 }
+                self.current_velocity = v;
                 v
             } else if self.brake_active {
                 if self.brake_speed > 0.0 {
                     self.brake_speed = (self.brake_speed - self.brake_decel_per_frame).max(0.0);
                 }
-                self.brake_speed * pitch_ratio
-            } else if self.playing {
-                // Decay temporary jog nudge smoothly
-                self.nudge_offset *= 0.9992;
-                let base_dir = if self.reverse_active { -1.0 } else { 1.0 };
-                base_dir * (pitch_ratio + self.nudge_offset).clamp(0.4, 1.6)
+                let v = f64::from(self.brake_speed * pitch_ratio);
+                self.current_velocity = v;
+                v
             } else {
-                0.0
+                self.current_velocity = target_play_vel;
+                target_play_vel
             };
 
-            last_speed = speed;
+            last_speed = speed as f32;
 
             // Advance parallel Slip Mode ghost playhead whenever playing
             if self.playing {
@@ -503,23 +611,30 @@ impl RealtimeDeck {
                 self.slip_playhead = self.playhead;
             }
 
+            // Stop-on-Hand 4 ms deadzone fade: silences stationary platter cleanly (zero DC hum)
+            let hand_stopped = (self.platter_touched && speed.abs() < SCRATCH_DEADZONE_VEL)
+                || (!self.playing && self.scratch_releasing && speed.abs() < SCRATCH_DEADZONE_VEL);
+            self.scratch_deadzone_ramp.set_target(
+                if hand_stopped { 0.0 } else { 1.0 },
+                self.deadzone_ramp_len,
+            );
+            let dz_gain = self.scratch_deadzone_ramp.next_value();
+
             let t_gain = self.transport_ramp.next_value();
             let c_gain = self.cut_ramp.next_value();
-            let ch_gain = self.channel_gain_ramp.next_value();
             let eo_gain = self.echo_out_ramp.next_value();
 
-            if t_gain <= 1e-6 && speed.abs() <= 1e-5 {
+            if (t_gain <= 1e-6 || dz_gain <= 1e-6) && speed.abs() <= 1e-5 {
                 frame[0] = 0.0;
                 frame[1] = 0.0;
                 continue;
             }
 
-            // Sample playback: Pure Rust WSOLA Key Lock when forward-playing with pitch shift,
-            // otherwise 4-point Cubic Hermite interpolation for crisp scratch/reverse/normal playback.
+            // Mandatory WSOLA Key Lock bypass during scratch, release, backspin, brake, or reverse.
+            // Authentic "wiki-wiki" scratch requires pure variable-pitch 4-point Cubic Hermite
+            // interpolation + dynamic anti-aliasing LPF at high speeds (|v| > 1.4).
             let use_wsola = key_lock
-                && !self.jog_touched
-                && !self.backspin_active
-                && !self.brake_active
+                && !is_vinyl_override
                 && !self.reverse_active
                 && speed > 0.45
                 && (speed - 1.0).abs() > 0.002;
@@ -528,13 +643,13 @@ impl RealtimeDeck {
                 self.wsola
                     .next_frame(&audio.samples, total_frames, self.playhead)
             } else {
-                sample_hermite_stereo(&audio.samples, total_frames, self.playhead)
+                let (hl, hr) = sample_hermite_stereo(&audio.samples, total_frames, self.playhead);
+                self.scratch_aa.process(hl, hr, speed.abs() as f32)
             };
 
             // 3 ms click-free micro-crossfade on Hot Cue / Slip / Loop jumps
             if self.xfade_remaining > 0 {
-                let alpha =
-                    1.0 - (self.xfade_remaining as f32) / (XFADE_FRAMES as f32);
+                let alpha = 1.0 - (self.xfade_remaining as f32) / (XFADE_FRAMES as f32);
                 let (old_l, old_r) =
                     sample_hermite_stereo(&audio.samples, total_frames, self.xfade_from_pos);
                 s_l = old_l * (1.0 - alpha) + s_l * alpha;
@@ -544,10 +659,10 @@ impl RealtimeDeck {
                 self.xfade_remaining -= 1;
             }
 
-            // Advance playhead & handle Beat Roll / Auto-Loop boundaries
-            self.playhead += f64::from(speed);
+            // Advance playhead & platter angle in exact 1:1 sync with real velocity
+            self.playhead += speed;
             self.platter_angle = (self.platter_angle
-                + speed * (PLATTER_RAD_PER_SEC_NOMINAL / (TARGET_SAMPLE_RATE as f32)))
+                + (speed as f32) * (PLATTER_RAD_PER_SEC_NOMINAL / (TARGET_SAMPLE_RATE as f32)))
                 .rem_euclid(TAU);
 
             if self.roll_active && self.roll_end > self.roll_start + 64.0 {
@@ -560,6 +675,7 @@ impl RealtimeDeck {
             } else if self.loop_active
                 && self.loop_end > self.loop_start + 64.0
                 && speed > 0.0
+                && !self.platter_touched
                 && self.playhead >= self.loop_end
             {
                 let over = self.playhead - self.loop_end;
@@ -569,23 +685,29 @@ impl RealtimeDeck {
             // Track end/start boundaries
             if self.playhead < 0.0 {
                 self.playhead = 0.0;
+                if self.platter_touched {
+                    self.current_velocity = 0.0;
+                }
                 if self.backspin_active {
                     self.backspin_active = false;
                     self.backspin_velocity = 0.0;
                 }
             } else if self.playhead >= (total_frames - 1) as f64 {
                 self.playhead = (total_frames - 1) as f64;
-                if !self.jog_touched {
+                if self.platter_touched {
+                    self.current_velocity = 0.0;
+                } else {
                     self.playing = false;
+                    self.scratch_releasing = false;
                     self.loop_active = false;
                     self.roll_active = false;
                 }
             }
 
-            // Per-deck DSP chain: 3-Band Isolator EQ -> Bipolar Filter -> Channel/Cut/EchoOut gain
+            // Per-deck pre-fader DSP chain: 3-Band Isolator EQ -> Bipolar Filter -> transport/cut/deadzone
             let (eq_l, eq_r) = self.eq.process(s_l, s_r);
             let (flt_l, flt_r) = self.filter.process(eq_l, eq_r, filter_val);
-            let final_gain = t_gain * c_gain * ch_gain * eo_gain;
+            let final_gain = t_gain * c_gain * eo_gain * dz_gain;
             let out_l = flt_l * final_gain;
             let out_r = flt_r * final_gain;
 
@@ -603,6 +725,9 @@ impl RealtimeDeck {
         };
         atomics.loaded.store(true, Ordering::Relaxed);
         atomics.playing.store(self.playing, Ordering::Relaxed);
+        atomics
+            .platter_touched
+            .store(self.platter_touched, Ordering::Relaxed);
         atomics
             .position_ms
             .store(frames_to_ms(self.playhead).min(audio.duration_ms), Ordering::Relaxed);
@@ -648,20 +773,30 @@ impl RealtimeDeck {
 }
 
 /// Strictly lock-free, zero-allocation real-time Dual-Deck DJ engine running at 48 kHz stereo
-/// directly inside `MixerRealtimeKernel`. Produces isolated `master_out` (for Internal Strip)
-/// AND `cue_out` (for dedicated PFL headphones — NEVER leaking to B1/B2).
+/// directly inside `MixerRealtimeKernel`. Produces TWO mathematically isolated stereo buses:
+/// - `dj_call_bus`: On-air broadcast bus (`CALL = ON` decks only -> routed to `B1`/`B2`, NEVER `A1`).
+/// - `dj_phone_bus`: DJ monitor bus (`FONE = ON` decks only -> routed strictly to `A1` / Cue headphones, NEVER `B1`/`B2`).
 pub struct DjRealtimeSource {
     cmd_cons: HeapCons<DjRtCommand>,
     reclaim_prod: HeapProd<Arc<DecodedAudio>>,
     atomics: Arc<SharedDjAtomics>,
     decks: [RealtimeDeck; 2],
     fx_rack: DjFxRack,
+    phone_fx_rack: DjFxRack,
     echo_out_deck: Option<usize>,
+    chan_gain_ramps: [GainRamp; 2],
+    call_gate_ramps: [GainRamp; 2],
+    phone_gate_ramps: [GainRamp; 2],
+    phone_pfl_ramps: [GainRamp; 2],
+    phone_vol_ramp: GainRamp,
     xfader_ramp_a: GainRamp,
     xfader_ramp_b: GainRamp,
     ramp_len: usize,
+    routing_ramp_len: usize,
     deck_a_buf: [f32; 512], // 256 stereo frames pre-allocated
     deck_b_buf: [f32; 512],
+    phone_onair_buf: [f32; 512],
+    phone_pfl_buf: [f32; 512],
 }
 
 impl DjRealtimeSource {
@@ -670,18 +805,48 @@ impl DjRealtimeSource {
         reclaim_prod: HeapProd<Arc<DecodedAudio>>,
         atomics: Arc<SharedDjAtomics>,
     ) -> Self {
+        let init_call_a = if atomics.decks[0].call_enabled.load(Ordering::Relaxed) {
+            1.0
+        } else {
+            0.0
+        };
+        let init_call_b = if atomics.decks[1].call_enabled.load(Ordering::Relaxed) {
+            1.0
+        } else {
+            0.0
+        };
+        let init_phone_a = if atomics.decks[0].phone_enabled.load(Ordering::Relaxed) {
+            1.0
+        } else {
+            0.0
+        };
+        let init_phone_b = if atomics.decks[1].phone_enabled.load(Ordering::Relaxed) {
+            1.0
+        } else {
+            0.0
+        };
+        let init_cue_vol = atomics.cue_volume.load(Ordering::Relaxed).clamp(0.0, 1.5);
         Self {
             cmd_cons,
             reclaim_prod,
             atomics,
             decks: [RealtimeDeck::new(), RealtimeDeck::new()],
             fx_rack: DjFxRack::new(TARGET_SAMPLE_RATE),
+            phone_fx_rack: DjFxRack::new(TARGET_SAMPLE_RATE),
             echo_out_deck: None,
+            chan_gain_ramps: [GainRamp::new(1.0), GainRamp::new(1.0)],
+            call_gate_ramps: [GainRamp::new(init_call_a), GainRamp::new(init_call_b)],
+            phone_gate_ramps: [GainRamp::new(init_phone_a), GainRamp::new(init_phone_b)],
+            phone_pfl_ramps: [GainRamp::new(0.0), GainRamp::new(0.0)],
+            phone_vol_ramp: GainRamp::new(init_cue_vol),
             xfader_ramp_a: GainRamp::new(0.707),
             xfader_ramp_b: GainRamp::new(0.707),
             ramp_len: ramp_frames(TARGET_SAMPLE_RATE, 2.5),
+            routing_ramp_len: ramp_frames(TARGET_SAMPLE_RATE, ROUTING_RAMP_MS),
             deck_a_buf: [0.0; 512],
             deck_b_buf: [0.0; 512],
+            phone_onair_buf: [0.0; 512],
+            phone_pfl_buf: [0.0; 512],
         }
     }
 
@@ -707,6 +872,12 @@ impl DjRealtimeSource {
                     d.base_bpm = base_bpm.clamp(55.0, 210.0);
                     d.playing = false;
                     d.playhead = 0.0;
+                    d.scratch_target_pos = 0.0;
+                    d.current_velocity = 0.0;
+                    d.platter_touched = false;
+                    d.scratch_releasing = false;
+                    d.scratch_deadzone_ramp = GainRamp::new(1.0);
+                    d.scratch_aa.reset();
                     d.slip_playhead = 0.0;
                     d.platter_angle = 0.0;
                     d.loop_active = false;
@@ -729,6 +900,11 @@ impl DjRealtimeSource {
                     }
                     self.decks[idx].playing = false;
                     self.decks[idx].playhead = 0.0;
+                    self.decks[idx].scratch_target_pos = 0.0;
+                    self.decks[idx].current_velocity = 0.0;
+                    self.decks[idx].platter_touched = false;
+                    self.decks[idx].scratch_releasing = false;
+                    self.decks[idx].scratch_aa.reset();
                 }
                 DjRtCommand::SetPlaying { deck, playing } => {
                     let idx = deck.index();
@@ -776,23 +952,23 @@ impl DjRealtimeSource {
                     let idx = deck.index();
                     self.decks[idx].base_bpm = bpm.clamp(55.0, 210.0);
                 }
-                DjRtCommand::JogTouch { deck, active } => {
+                DjRtCommand::PlatterTouch { deck, active }
+                | DjRtCommand::JogTouch { deck, active } => {
                     let idx = deck.index();
                     let slip = self.atomics.decks[idx].slip_enabled.load(Ordering::Relaxed);
-                    let d = &mut self.decks[idx];
-                    d.jog_touched = active;
-                    if active {
-                        d.jog_velocity = 0.0;
-                        d.backspin_active = false;
-                        d.brake_active = false;
-                    } else {
-                        d.jog_velocity = 0.0;
-                        d.snap_back_to_slip_if_enabled(slip);
-                    }
+                    self.decks[idx].handle_platter_touch(active, slip);
+                }
+                DjRtCommand::PlatterDelta {
+                    deck,
+                    delta_samples,
+                } => {
+                    self.decks[deck.index()].handle_platter_delta(delta_samples);
                 }
                 DjRtCommand::JogVelocity { deck, velocity } => {
+                    // Legacy velocity compatibility: convert velocity into a smooth 16 ms target delta
                     let idx = deck.index();
-                    self.decks[idx].jog_velocity = velocity.clamp(-12.0, 12.0);
+                    let delta = f64::from(velocity.clamp(-8.0, 8.0)) * 768.0;
+                    self.decks[idx].handle_platter_delta(delta);
                 }
                 DjRtCommand::JogNudge { deck, delta } => {
                     let idx = deck.index();
@@ -806,6 +982,9 @@ impl DjRealtimeSource {
                         d.backspin_active = true;
                         d.backspin_velocity = -6.5;
                         d.brake_active = false;
+                        d.platter_touched = false;
+                        d.scratch_releasing = false;
+                        d.wsola.reset();
                     }
                 }
                 DjRtCommand::SetVinylBrake {
@@ -822,6 +1001,7 @@ impl DjRealtimeSource {
                         let frames = (duration_ms.clamp(80.0, 3_000.0) / 1000.0)
                             * (TARGET_SAMPLE_RATE as f32);
                         d.brake_decel_per_frame = 1.0 / frames.max(64.0);
+                        d.wsola.reset();
                     } else {
                         d.brake_active = false;
                         d.brake_speed = 1.0;
@@ -931,6 +1111,10 @@ impl DjRealtimeSource {
                 DjRtCommand::StopAll => {
                     for d in &mut self.decks {
                         d.playing = false;
+                        d.platter_touched = false;
+                        d.scratch_releasing = false;
+                        d.current_velocity = 0.0;
+                        d.scratch_aa.reset();
                         d.loop_active = false;
                         d.roll_active = false;
                         d.reverse_active = false;
@@ -941,22 +1125,32 @@ impl DjRealtimeSource {
                     }
                     self.echo_out_deck = None;
                     self.fx_rack.clear_tails();
+                    self.phone_fx_rack.clear_tails();
                 }
             }
         }
     }
 
-    /// Renders one 48 kHz stereo block into BOTH:
-    /// - `master_out` -> summed into the Phase 2 Mixer Internal Strip (`Voicepad & DJ`)
-    /// - `cue_out` -> routed EXCLUSIVELY to the configured headphone PFL bus (NEVER B1/B2)
-    pub fn render_block_48k(&mut self, master_out: &mut [f32], cue_out: &mut [f32]) {
+    /// Renders one 48 kHz stereo block into TWO mathematically isolated stereo buses:
+    /// - `dj_call_bus`: On-air broadcast output (`CALL = ON` decks only -> B1/B2, NEVER A1).
+    /// - `dj_phone_bus`: DJ monitor output (`FONE = ON` decks only -> A1 / Cue headphones, NEVER B1/B2).
+    ///
+    /// Smart PFL rule:
+    /// - `FONE = ON, CALL = OFF`: routed to `dj_phone_bus` in **PFL** (Pre-Fader / Pre-Crossfader),
+    ///   with **zero samples** entering `dj_call_bus`.
+    /// - `FONE = ON, CALL = ON`: routed to both buses respecting channel fader & Crossfader.
+    /// - `FONE = OFF, CALL = ON`: routed strictly to `dj_call_bus`, with **zero samples** in `dj_phone_bus`.
+    pub fn render_block_48k(&mut self, dj_call_bus: &mut [f32], dj_phone_bus: &mut [f32]) {
         self.drain_commands();
 
-        let len = master_out.len().min(self.deck_a_buf.len());
+        let len = dj_call_bus
+            .len()
+            .min(dj_phone_bus.len())
+            .min(self.deck_a_buf.len());
         let buf_a = &mut self.deck_a_buf[..len];
         let buf_b = &mut self.deck_b_buf[..len];
 
-        // 1. Render Deck A and Deck B independently (pre-crossfader -> clean PFL CUE!)
+        // 1. Render Deck A and Deck B independently (pre-fader & pre-crossfader)
         self.decks[0].render_block(buf_a, &self.atomics.decks[0]);
         self.decks[1].render_block(buf_b, &self.atomics.decks[1]);
 
@@ -985,14 +1179,31 @@ impl DjRealtimeSource {
             bpm_a
         };
 
-        // Prime echo tail continuously when Echo is armed on Deck A/B or Echo Out is active
+        // Prime echo tail continuously when Echo Out is active on an on-air deck
+        let call_a = self.atomics.decks[0].call_enabled.load(Ordering::Relaxed);
+        let call_b = self.atomics.decks[1].call_enabled.load(Ordering::Relaxed);
+        let phone_a = self.atomics.decks[0].phone_enabled.load(Ordering::Relaxed);
+        let phone_b = self.atomics.decks[1].phone_enabled.load(Ordering::Relaxed);
+
         if self.echo_out_deck == Some(0) && !self.decks[0].echo_out_ramp.is_finished() {
-            self.fx_rack.prime_echo_from_block(buf_a, bpm_a, fx_div);
+            if call_a {
+                self.fx_rack.prime_echo_from_block(buf_a, bpm_a, fx_div);
+            }
+            if phone_a && call_a {
+                self.phone_fx_rack
+                    .prime_echo_from_block(buf_a, bpm_a, fx_div);
+            }
         } else if self.echo_out_deck == Some(1) && !self.decks[1].echo_out_ramp.is_finished() {
-            self.fx_rack.prime_echo_from_block(buf_b, bpm_b, fx_div);
+            if call_b {
+                self.fx_rack.prime_echo_from_block(buf_b, bpm_b, fx_div);
+            }
+            if phone_b && call_b {
+                self.phone_fx_rack
+                    .prime_echo_from_block(buf_b, bpm_b, fx_div);
+            }
         }
 
-        // Apply Deck-targeted FX
+        // Apply Deck-targeted FX directly to each deck's isolated buffer
         if fx_target == DjFxTarget::DeckA {
             self.fx_rack.process_block(
                 buf_a,
@@ -1015,7 +1226,14 @@ impl DjRealtimeSource {
             );
         }
 
-        // 2. Crossfader summing -> DJ Master Bus
+        // 2. Configure 3 ms click-free smoothing ramps for faders, crossfader, FONE & CALL gates
+        let chan_gain_a =
+            db_to_linear(self.atomics.decks[0].gain_db.load(Ordering::Relaxed).clamp(-60.0, 12.0));
+        let chan_gain_b =
+            db_to_linear(self.atomics.decks[1].gain_db.load(Ordering::Relaxed).clamp(-60.0, 12.0));
+        self.chan_gain_ramps[0].set_target(chan_gain_a, self.routing_ramp_len);
+        self.chan_gain_ramps[1].set_target(chan_gain_b, self.routing_ramp_len);
+
         let xfade_pos = self.atomics.crossfader.load(Ordering::Relaxed);
         let xfade_curve = if self.atomics.crossfader_curve.load(Ordering::Relaxed) == 1 {
             CrossfaderCurve::ScratchCut
@@ -1026,20 +1244,87 @@ impl DjRealtimeSource {
         self.xfader_ramp_a.set_target(target_ga, self.ramp_len);
         self.xfader_ramp_b.set_target(target_gb, self.ramp_len);
 
+        self.call_gate_ramps[0]
+            .set_target(if call_a { 1.0 } else { 0.0 }, self.routing_ramp_len);
+        self.call_gate_ramps[1]
+            .set_target(if call_b { 1.0 } else { 0.0 }, self.routing_ramp_len);
+        self.phone_gate_ramps[0]
+            .set_target(if phone_a { 1.0 } else { 0.0 }, self.routing_ramp_len);
+        self.phone_gate_ramps[1]
+            .set_target(if phone_b { 1.0 } else { 0.0 }, self.routing_ramp_len);
+
+        let pfl_a = phone_a && !call_a;
+        let pfl_b = phone_b && !call_b;
+        self.phone_pfl_ramps[0]
+            .set_target(if pfl_a { 1.0 } else { 0.0 }, self.routing_ramp_len);
+        self.phone_pfl_ramps[1]
+            .set_target(if pfl_b { 1.0 } else { 0.0 }, self.routing_ramp_len);
+
+        let cue_vol = self.atomics.cue_volume.load(Ordering::Relaxed).clamp(0.0, 1.5);
+        self.phone_vol_ramp
+            .set_target(cue_vol, self.routing_ramp_len);
+
+        // 3. Build strictly isolated `dj_call_bus`, `phone_onair_buf`, and `phone_pfl_buf`
         for i in (0..len).step_by(TARGET_CHANNELS) {
-            let ga = self.xfader_ramp_a.next_value();
-            let gb = self.xfader_ramp_b.next_value();
-            master_out[i] = buf_a[i] * ga + buf_b[i] * gb;
-            master_out[i + 1] = buf_a[i + 1] * ga + buf_b[i + 1] * gb;
+            let ch_a = self.chan_gain_ramps[0].next_value();
+            let ch_b = self.chan_gain_ramps[1].next_value();
+            let xf_a = self.xfader_ramp_a.next_value();
+            let xf_b = self.xfader_ramp_b.next_value();
+            let post_a = ch_a * xf_a;
+            let post_b = ch_b * xf_b;
+
+            let cg_a = self.call_gate_ramps[0].next_value();
+            let cg_b = self.call_gate_ramps[1].next_value();
+            let pg_a = self.phone_gate_ramps[0].next_value();
+            let pg_b = self.phone_gate_ramps[1].next_value();
+            let pfl_w_a = self.phone_pfl_ramps[0].next_value();
+            let pfl_w_b = self.phone_pfl_ramps[1].next_value();
+
+            let al = buf_a[i];
+            let ar = buf_a[i + 1];
+            let bl = buf_b[i];
+            let br = buf_b[i + 1];
+
+            // Bus 1: `dj_call_bus` (strictly `CALL = ON` decks, post-fader & post-crossfader)
+            let call_g_a = post_a * cg_a;
+            let call_g_b = post_b * cg_b;
+            dj_call_bus[i] = al * call_g_a + bl * call_g_b;
+            dj_call_bus[i + 1] = ar * call_g_a + br * call_g_b;
+
+            // Bus 2a: Phone On-Air component (`FONE = ON && CALL = ON`, respects fader & crossfader)
+            let onair_g_a = post_a * pg_a * (1.0 - pfl_w_a);
+            let onair_g_b = post_b * pg_b * (1.0 - pfl_w_b);
+            self.phone_onair_buf[i] = al * onair_g_a + bl * onair_g_b;
+            self.phone_onair_buf[i + 1] = ar * onair_g_a + br * onair_g_b;
+
+            // Bus 2b: Phone PFL component (`FONE = ON && CALL = OFF`, Pre-Fader & Pre-Crossfader)
+            let pfl_g_a = pg_a * pfl_w_a;
+            let pfl_g_b = pg_b * pfl_w_b;
+            self.phone_pfl_buf[i] = al * pfl_g_a + bl * pfl_g_b;
+            self.phone_pfl_buf[i + 1] = ar * pfl_g_a + br * pfl_g_b;
         }
 
-        // Apply Master-targeted FX (or Echo Out tail if target is Master)
+        // 4. Master-targeted FX processed independently per bus so zero FX tail leaks across buses
         if fx_target == DjFxTarget::Master || self.echo_out_deck.is_some() {
             let echo_tail_only = self.echo_out_deck.is_some() && !fx_enabled;
             if fx_target == DjFxTarget::Master || echo_tail_only {
+                let effective_type = if echo_tail_only {
+                    DjFxType::Echo
+                } else {
+                    fx_type
+                };
                 self.fx_rack.process_block(
-                    &mut master_out[..len],
-                    if echo_tail_only { DjFxType::Echo } else { fx_type },
+                    &mut dj_call_bus[..len],
+                    effective_type,
+                    fx_enabled,
+                    fx_wet,
+                    master_bpm,
+                    fx_div,
+                    echo_tail_only,
+                );
+                self.phone_fx_rack.process_block(
+                    &mut self.phone_onair_buf[..len],
+                    effective_type,
                     fx_enabled,
                     fx_wet,
                     master_bpm,
@@ -1049,11 +1334,15 @@ impl DjRealtimeSource {
             }
         }
 
-        // 3. Soft-limit DJ Master & build isolated PFL CUE mix
-        let cue_a = self.atomics.decks[0].cue_enabled.load(Ordering::Relaxed);
-        let cue_b = self.atomics.decks[1].cue_enabled.load(Ordering::Relaxed);
+        // 5. Soft-limit `dj_call_bus` & sum `dj_phone_bus` (balancing PFL vs On-Air only when both active)
         let cue_mix = self.atomics.cue_mix.load(Ordering::Relaxed).clamp(0.0, 1.0);
-        let cue_vol = self.atomics.cue_volume.load(Ordering::Relaxed).clamp(0.0, 1.5);
+        let has_pfl = pfl_a || pfl_b;
+        let has_onair_phone = (phone_a && call_a) || (phone_b && call_b);
+        let (pfl_mix_w, onair_mix_w) = if has_pfl && has_onair_phone {
+            (1.0 - cue_mix * 0.7, 0.3 + cue_mix * 0.7)
+        } else {
+            (1.0, 1.0)
+        };
 
         let mut m_peak_l = 0.0_f32;
         let mut m_peak_r = 0.0_f32;
@@ -1061,44 +1350,31 @@ impl DjRealtimeSource {
         let mut c_peak_r = 0.0_f32;
 
         for i in (0..len).step_by(TARGET_CHANNELS) {
-            let ml = soft_limit(master_out[i]);
-            let mr = soft_limit(master_out[i + 1]);
-            master_out[i] = ml;
-            master_out[i + 1] = mr;
+            let ml = soft_limit(dj_call_bus[i]);
+            let mr = soft_limit(dj_call_bus[i + 1]);
+            dj_call_bus[i] = ml;
+            dj_call_bus[i + 1] = mr;
             m_peak_l = m_peak_l.max(ml.abs());
             m_peak_r = m_peak_r.max(mr.abs());
 
-            let mut pfl_l = 0.0_f32;
-            let mut pfl_r = 0.0_f32;
-            if cue_a {
-                pfl_l += buf_a[i];
-                pfl_r += buf_a[i + 1];
-            }
-            if cue_b {
-                pfl_l += buf_b[i];
-                pfl_r += buf_b[i + 1];
-            }
+            let p_vol = self.phone_vol_ramp.next_value();
+            let raw_pl = self.phone_pfl_buf[i] * pfl_mix_w + self.phone_onair_buf[i] * onair_mix_w;
+            let raw_pr =
+                self.phone_pfl_buf[i + 1] * pfl_mix_w + self.phone_onair_buf[i + 1] * onair_mix_w;
+            let pl = soft_limit(raw_pl * p_vol);
+            let pr = soft_limit(raw_pr * p_vol);
 
-            // Cue / Master headphone mix (only outputs when at least one CUE is armed or mix > 0)
-            let cl = if cue_a || cue_b {
-                soft_limit((pfl_l * (1.0 - cue_mix) + ml * cue_mix) * cue_vol)
-            } else {
-                0.0
-            };
-            let cr = if cue_a || cue_b {
-                soft_limit((pfl_r * (1.0 - cue_mix) + mr * cue_mix) * cue_vol)
-            } else {
-                0.0
-            };
-            cue_out[i] = cl;
-            cue_out[i + 1] = cr;
-            c_peak_l = c_peak_l.max(cl.abs());
-            c_peak_r = c_peak_r.max(cr.abs());
+            dj_phone_bus[i] = pl;
+            dj_phone_bus[i + 1] = pr;
+            c_peak_l = c_peak_l.max(pl.abs());
+            c_peak_r = c_peak_r.max(pr.abs());
         }
 
-        if len < master_out.len() {
-            master_out[len..].fill(0.0);
-            cue_out[len..].fill(0.0);
+        if len < dj_call_bus.len() {
+            dj_call_bus[len..].fill(0.0);
+        }
+        if len < dj_phone_bus.len() {
+            dj_phone_bus[len..].fill(0.0);
         }
 
         atomic_max_f32(&self.atomics.master_peak_l, m_peak_l);
@@ -1220,5 +1496,374 @@ impl DjController {
         self.atomics
             .fx_beat_div
             .store(beat_division.clamp(0.125, 4.0), Ordering::Relaxed);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_sine_track(freq_hz: f32, amp: f32, frames: usize) -> Arc<DecodedAudio> {
+        let mut samples = vec![0.0_f32; frames * TARGET_CHANNELS];
+        for f in 0..frames {
+            let s = (TAU * freq_hz * (f as f32) / (TARGET_SAMPLE_RATE as f32)).sin() * amp;
+            samples[f * 2] = s;
+            samples[f * 2 + 1] = s;
+        }
+        Arc::new(DecodedAudio {
+            samples,
+            sample_rate: TARGET_SAMPLE_RATE,
+            channels: TARGET_CHANNELS,
+            duration_ms: ((frames as u64) * 1000) / u64::from(TARGET_SAMPLE_RATE),
+        })
+    }
+
+    fn make_constant_track(val: f32, frames: usize) -> Arc<DecodedAudio> {
+        Arc::new(DecodedAudio {
+            samples: vec![val; frames * TARGET_CHANNELS],
+            sample_rate: TARGET_SAMPLE_RATE,
+            channels: TARGET_CHANNELS,
+            duration_ms: ((frames as u64) * 1000) / u64::from(TARGET_SAMPLE_RATE),
+        })
+    }
+
+    #[test]
+    fn dual_bus_strict_isolation_deck_a_call_only_and_deck_b_phone_pfl() {
+        let cfg = DjConfig {
+            cue_volume: 1.0,
+            ..Default::default()
+        };
+
+        // Main scenario: BOTH Deck A and Deck B playing simultaneously
+        let (ctrl, mut src, _reclaim) = DjController::create(&cfg);
+        let track_a = make_sine_track(440.0, 0.5, 48_000);
+        let track_b = make_sine_track(1_320.0, 0.5, 48_000);
+
+        ctrl.send(DjRtCommand::LoadTrack {
+            deck: DeckId::A,
+            audio: Arc::clone(&track_a),
+            base_bpm: 120.0,
+        })
+        .unwrap();
+        ctrl.send(DjRtCommand::LoadTrack {
+            deck: DeckId::B,
+            audio: Arc::clone(&track_b),
+            base_bpm: 120.0,
+        })
+        .unwrap();
+
+        // Mandatory scenario:
+        // Deck A -> CALL = ON, FONE = OFF (people on call hear A, DJ hears nothing of A)
+        // Deck B -> CALL = OFF, FONE = ON (DJ hears B in PFL even with crossfader 100% on A & fader B down!)
+        ctrl.atomics.decks[0].call_enabled.store(true, Ordering::Relaxed);
+        ctrl.atomics.decks[0].phone_enabled.store(false, Ordering::Relaxed);
+        ctrl.atomics.decks[1].call_enabled.store(false, Ordering::Relaxed);
+        ctrl.atomics.decks[1].phone_enabled.store(true, Ordering::Relaxed);
+        ctrl.atomics.decks[1].gain_db.store(-60.0, Ordering::Relaxed);
+        ctrl.set_crossfader(-1.0); // 100% Deck A on crossfader!
+
+        ctrl.send(DjRtCommand::SetPlaying {
+            deck: DeckId::A,
+            playing: true,
+        })
+        .unwrap();
+        ctrl.send(DjRtCommand::SetPlaying {
+            deck: DeckId::B,
+            playing: true,
+        })
+        .unwrap();
+
+        // Reference instance with ONLY Deck A loaded (to verify exact zero bleed from B into dj_call_bus)
+        let (ctrl_a_only, mut src_a_only, _rec_a) = DjController::create(&cfg);
+        ctrl_a_only
+            .send(DjRtCommand::LoadTrack {
+                deck: DeckId::A,
+                audio: Arc::clone(&track_a),
+                base_bpm: 120.0,
+            })
+            .unwrap();
+        ctrl_a_only.atomics.decks[0]
+            .call_enabled
+            .store(true, Ordering::Relaxed);
+        ctrl_a_only.atomics.decks[0]
+            .phone_enabled
+            .store(false, Ordering::Relaxed);
+        ctrl_a_only.set_crossfader(-1.0);
+        ctrl_a_only
+            .send(DjRtCommand::SetPlaying {
+                deck: DeckId::A,
+                playing: true,
+            })
+            .unwrap();
+
+        // Reference instance with ONLY Deck B loaded (to verify exact zero bleed from A into dj_phone_bus)
+        let (ctrl_b_only, mut src_b_only, _rec_b) = DjController::create(&cfg);
+        ctrl_b_only
+            .send(DjRtCommand::LoadTrack {
+                deck: DeckId::B,
+                audio: Arc::clone(&track_b),
+                base_bpm: 120.0,
+            })
+            .unwrap();
+        ctrl_b_only.atomics.decks[1]
+            .call_enabled
+            .store(false, Ordering::Relaxed);
+        ctrl_b_only.atomics.decks[1]
+            .phone_enabled
+            .store(true, Ordering::Relaxed);
+        ctrl_b_only.atomics.decks[1]
+            .gain_db
+            .store(-60.0, Ordering::Relaxed);
+        ctrl_b_only.set_crossfader(-1.0);
+        ctrl_b_only
+            .send(DjRtCommand::SetPlaying {
+                deck: DeckId::B,
+                playing: true,
+            })
+            .unwrap();
+
+        let mut call_buf = [0.0_f32; 512];
+        let mut phone_buf = [0.0_f32; 512];
+        let mut ref_a_call = [0.0_f32; 512];
+        let mut ref_a_phone = [0.0_f32; 512];
+        let mut ref_b_call = [0.0_f32; 512];
+        let mut ref_b_phone = [0.0_f32; 512];
+
+        // Settle 3 ms ramps (4 blocks = ~21 ms)
+        for _ in 0..4 {
+            src.render_block_48k(&mut call_buf, &mut phone_buf);
+            src_a_only.render_block_48k(&mut ref_a_call, &mut ref_a_phone);
+            src_b_only.render_block_48k(&mut ref_b_call, &mut ref_b_phone);
+        }
+
+        // Measure steady-state block
+        src.render_block_48k(&mut call_buf, &mut phone_buf);
+        src_a_only.render_block_48k(&mut ref_a_call, &mut ref_a_phone);
+        src_b_only.render_block_48k(&mut ref_b_call, &mut ref_b_phone);
+
+        let call_peak = call_buf.iter().fold(0.0_f32, |acc, &x| acc.max(x.abs()));
+        let phone_peak = phone_buf.iter().fold(0.0_f32, |acc, &x| acc.max(x.abs()));
+        assert!(call_peak > 0.45, "Deck A must be audible on dj_call_bus, peak={call_peak}");
+        assert!(
+            phone_peak > 0.45,
+            "Deck B must be audible in PFL on dj_phone_bus despite crossfader=-1 & fader=-60dB, peak={phone_peak}"
+        );
+
+        // Mathematical zero-bleed check:
+        // 1. `dj_call_bus` matches Deck-A-only identically (ZERO samples from Deck B!)
+        let max_call_leak = call_buf
+            .iter()
+            .zip(ref_a_call.iter())
+            .fold(0.0_f32, |acc, (&a, &b)| acc.max((a - b).abs()));
+        assert!(
+            max_call_leak < 1e-6,
+            "Leak detected from Deck B into dj_call_bus: max_diff={max_call_leak}"
+        );
+
+        // 2. `dj_phone_bus` matches Deck-B-only identically (ZERO samples from Deck A!)
+        let max_phone_leak = phone_buf
+            .iter()
+            .zip(ref_b_phone.iter())
+            .fold(0.0_f32, |acc, (&a, &b)| acc.max((a - b).abs()));
+        assert!(
+            max_phone_leak < 1e-6,
+            "Leak detected from Deck A into dj_phone_bus: max_diff={max_phone_leak}"
+        );
+
+        // 3. Deck-B-only produces exact zero on dj_call_bus; Deck-A-only produces exact zero on dj_phone_bus
+        assert!(ref_b_call.iter().all(|&x| x == 0.0));
+        assert!(ref_a_phone.iter().all(|&x| x == 0.0));
+    }
+
+    #[test]
+    fn scratch_physics_smooth_velocity_reverse_deadzone_and_slipmat_release() {
+        let cfg = DjConfig {
+            cue_volume: 1.0,
+            ..Default::default()
+        };
+        let (ctrl, mut src, _reclaim) = DjController::create(&cfg);
+        let track = make_sine_track(330.0, 0.5, 48_000 * 4);
+
+        ctrl.send(DjRtCommand::LoadTrack {
+            deck: DeckId::A,
+            audio: track,
+            base_bpm: 120.0,
+        })
+        .unwrap();
+        let mut call_buf = [0.0_f32; 512];
+        let mut phone_buf = [0.0_f32; 512];
+        // Drain LoadTrack first so pitch_percent reset happens before we arm +8% pitch + Key Lock
+        src.render_block_48k(&mut call_buf, &mut phone_buf);
+
+        // Enable Key Lock (+8% pitch) to verify mandatory WSOLA bypass during scratch
+        ctrl.atomics.decks[0].key_lock.store(true, Ordering::Relaxed);
+        ctrl.atomics.decks[0]
+            .pitch_percent
+            .store(8.0, Ordering::Relaxed);
+        ctrl.send(DjRtCommand::SeekMs {
+            deck: DeckId::A,
+            position_ms: 1_000,
+        })
+        .unwrap();
+        ctrl.send(DjRtCommand::SetPlaying {
+            deck: DeckId::A,
+            playing: true,
+        })
+        .unwrap();
+
+        for _ in 0..4 {
+            src.render_block_48k(&mut call_buf, &mut phone_buf);
+        }
+
+        // 1. Touch platter and apply a step forward delta (+2400 samples) -> must NOT teleport playhead
+        let start_playhead = src.decks[0].playhead;
+        ctrl.send(DjRtCommand::PlatterTouch {
+            deck: DeckId::A,
+            active: true,
+        })
+        .unwrap();
+        ctrl.send(DjRtCommand::PlatterDelta {
+            deck: DeckId::A,
+            delta_samples: 2_400.0,
+        })
+        .unwrap();
+
+        let prev_vel = src.decks[0].current_velocity;
+        src.render_block_48k(&mut call_buf, &mut phone_buf);
+        let after_one_block_pos = src.decks[0].playhead;
+        let after_one_block_vel = src.decks[0].current_velocity;
+
+        assert!(
+            after_one_block_pos > start_playhead && after_one_block_pos < start_playhead + 2_000.0,
+            "Playhead must track smoothly without teleporting: start={start_playhead}, after={after_one_block_pos}"
+        );
+        assert!(
+            after_one_block_vel > prev_vel && after_one_block_vel <= SCRATCH_MAX_VELOCITY,
+            "Velocity should ramp smoothly forward: prev={prev_vel}, next={after_one_block_vel}"
+        );
+
+        // 2. Pull backward (reverse direction) -> negative velocity and decreasing playhead
+        ctrl.send(DjRtCommand::PlatterDelta {
+            deck: DeckId::A,
+            delta_samples: -6_000.0,
+        })
+        .unwrap();
+        let pos_before_rev = src.decks[0].playhead;
+        for _ in 0..4 {
+            src.render_block_48k(&mut call_buf, &mut phone_buf);
+        }
+        assert!(
+            src.decks[0].current_velocity < -0.5,
+            "Expected negative reverse scratch velocity, got {}",
+            src.decks[0].current_velocity
+        );
+        assert!(
+            src.decks[0].playhead < pos_before_rev,
+            "Playhead should move backward during reverse scratch"
+        );
+
+        // 3. Stop hand on vinyl -> velocity settles below 0.03 and deadzone fades audio to exact 0.0
+        for _ in 0..30 {
+            src.render_block_48k(&mut call_buf, &mut phone_buf);
+        }
+        assert!(
+            src.decks[0].current_velocity.abs() < SCRATCH_DEADZONE_VEL,
+            "Stationary platter velocity should settle in deadzone, got {}",
+            src.decks[0].current_velocity
+        );
+        let stopped_peak = call_buf.iter().fold(0.0_f32, |acc, &x| acc.max(x.abs()));
+        assert!(
+            stopped_peak < 1e-5,
+            "Stationary touched platter must fade to silence (zero DC hum), peak={stopped_peak}"
+        );
+
+        // 4. Release platter while playing -> smooth slipmat spin-up back to nominal pitch_ratio (1.08)
+        ctrl.send(DjRtCommand::PlatterTouch {
+            deck: DeckId::A,
+            active: false,
+        })
+        .unwrap();
+        src.render_block_48k(&mut call_buf, &mut phone_buf);
+        let vel_after_5ms = src.decks[0].current_velocity;
+        assert!(
+            vel_after_5ms > 0.15 && vel_after_5ms < 0.75,
+            "Slipmat release should accelerate smoothly, not snap instantly: vel_5ms={vel_after_5ms}"
+        );
+
+        // After ~45 ms (8 more blocks) should be close to target 1.08
+        for _ in 0..8 {
+            src.render_block_48k(&mut call_buf, &mut phone_buf);
+        }
+        assert!(
+            src.decks[0].current_velocity > 0.95,
+            "Expected smooth recovery near nominal speed after ~45 ms, got {}",
+            src.decks[0].current_velocity
+        );
+
+        // After ~150 ms should settle cleanly to 1.08
+        for _ in 0..25 {
+            src.render_block_48k(&mut call_buf, &mut phone_buf);
+        }
+        assert!(
+            (src.decks[0].current_velocity - 1.08).abs() < 0.01,
+            "Expected settled speed 1.08, got {}",
+            src.decks[0].current_velocity
+        );
+    }
+
+    #[test]
+    fn scratch_works_when_deck_is_paused_and_decays_to_silence_on_release() {
+        let cfg = DjConfig {
+            cue_volume: 1.0,
+            ..Default::default()
+        };
+        let (ctrl, mut src, _reclaim) = DjController::create(&cfg);
+        let track = make_constant_track(0.5, 48_000 * 2);
+
+        ctrl.send(DjRtCommand::LoadTrack {
+            deck: DeckId::A,
+            audio: track,
+            base_bpm: 120.0,
+        })
+        .unwrap();
+        ctrl.send(DjRtCommand::SeekMs {
+            deck: DeckId::A,
+            position_ms: 500,
+        })
+        .unwrap();
+        // Deck stays PAUSED (`playing = false`)
+        ctrl.send(DjRtCommand::PlatterTouch {
+            deck: DeckId::A,
+            active: true,
+        })
+        .unwrap();
+        ctrl.send(DjRtCommand::PlatterDelta {
+            deck: DeckId::A,
+            delta_samples: 3_000.0,
+        })
+        .unwrap();
+
+        let mut call_buf = [0.0_f32; 512];
+        let mut phone_buf = [0.0_f32; 512];
+        src.render_block_48k(&mut call_buf, &mut phone_buf);
+        src.render_block_48k(&mut call_buf, &mut phone_buf);
+
+        let peak_while_scratching = call_buf.iter().fold(0.0_f32, |acc, &x| acc.max(x.abs()));
+        assert!(
+            peak_while_scratching > 0.25,
+            "Scratching a paused deck must produce audible audio, peak={peak_while_scratching}"
+        );
+
+        // Release while paused -> velocity decays smoothly to 0.0 and output fades to silence
+        ctrl.send(DjRtCommand::PlatterTouch {
+            deck: DeckId::A,
+            active: false,
+        })
+        .unwrap();
+        for _ in 0..30 {
+            src.render_block_48k(&mut call_buf, &mut phone_buf);
+        }
+        assert!(src.decks[0].current_velocity.abs() < 1e-4);
+        assert!(call_buf.iter().all(|&x| x.abs() < 1e-5));
     }
 }

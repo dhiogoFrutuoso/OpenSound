@@ -2,27 +2,39 @@ import React, { useEffect, useRef } from "react";
 import { getDeckTelemetry } from "../../lib/djTelemetry";
 import type { DeckId } from "../../types";
 
+/**
+ * Authentic 33 1/3 RPM vinyl scaling at 48 kHz:
+ * 1 full platter revolution (2π rad) = 1.8 seconds of audio = 86,400 stereo frames.
+ */
+const SAMPLES_PER_VINYL_REV = 86_400;
+const TWO_PI = Math.PI * 2;
+const SPINDLE_MIN_DIST_PX = 4;
+
 interface DjJogWheelCanvasProps {
   deck: DeckId;
   accentColor: string;
   size?: number;
-  onJogTouch: (active: boolean) => void;
-  onJogVelocity: (velocity: number) => void;
+  scratchSensitivity?: number;
+  onPlatterTouch: (active: boolean) => void;
+  onPlatterDelta: (deltaSamples: number) => void;
   onJogNudge: (delta: number) => void;
 }
 
 /**
  * Interactive 60 FPS hardware vinyl jog platter (`<canvas>`).
- * - Dragging the top vinyl platter engages Scratch mode (4-point Hermite playback in Rust).
- * - Dragging the outer knurled rim nudges/bends pitch smoothly for beatmatching.
+ * - Dragging the vinyl platter sends unwrapped angular displacement (`delta_samples`)
+ *   into the lock-free spring-damper turntable physics engine in Rust.
+ * - Dragging the outer knurled aluminum rim nudges/bends pitch smoothly for beatmatching.
+ * - Visual platter rotation tracks Rust's actual `platterAngleRad` 1:1 with the sound.
  */
 export const DjJogWheelCanvas: React.FC<DjJogWheelCanvasProps> = React.memo(
   ({
     deck,
     accentColor,
     size = 136,
-    onJogTouch,
-    onJogVelocity,
+    scratchSensitivity = 1.0,
+    onPlatterTouch,
+    onPlatterDelta,
     onJogNudge,
   }) => {
     const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -30,7 +42,6 @@ export const DjJogWheelCanvas: React.FC<DjJogWheelCanvasProps> = React.memo(
       pointerId: number;
       mode: "scratch" | "nudge";
       lastAngle: number;
-      lastTime: number;
     } | null>(null);
 
     useEffect(() => {
@@ -61,17 +72,21 @@ export const DjJogWheelCanvas: React.FC<DjJogWheelCanvasProps> = React.memo(
 
             // Outer knurled aluminum pitch-bend rim
             ctx.beginPath();
-            ctx.arc(cx, cy, outerR, 0, Math.PI * 2);
+            ctx.arc(cx, cy, outerR, 0, TWO_PI);
             ctx.fillStyle = "#131519";
             ctx.fill();
             ctx.lineWidth = 1.5;
-            ctx.strokeStyle = tel.playing ? accentColor : "#323846";
+            ctx.strokeStyle = tel.platterTouched
+              ? "#F59E0B"
+              : tel.playing
+                ? accentColor
+                : "#323846";
             ctx.stroke();
 
             // Subtle strobe dots around outer rim
             const dotCount = 36;
             for (let i = 0; i < dotCount; i++) {
-              const a = (i / dotCount) * Math.PI * 2 + tel.platterAngleRad * 0.35;
+              const a = (i / dotCount) * TWO_PI + tel.platterAngleRad * 0.35;
               const dx = cx + Math.cos(a) * (outerR - 3.5);
               const dy = cy + Math.sin(a) * (outerR - 3.5);
               ctx.fillStyle = i % 3 === 0 ? "#475066" : "#242832";
@@ -80,11 +95,11 @@ export const DjJogWheelCanvas: React.FC<DjJogWheelCanvasProps> = React.memo(
 
             // Matte vinyl platter surface
             ctx.beginPath();
-            ctx.arc(cx, cy, vinylR, 0, Math.PI * 2);
+            ctx.arc(cx, cy, vinylR, 0, TWO_PI);
             ctx.fillStyle = "#0B0C0E";
             ctx.fill();
-            ctx.lineWidth = 1;
-            ctx.strokeStyle = "#242832";
+            ctx.lineWidth = tel.platterTouched ? 1.5 : 1;
+            ctx.strokeStyle = tel.platterTouched ? accentColor : "#242832";
             ctx.stroke();
 
             // Concentric vinyl grooves
@@ -92,7 +107,7 @@ export const DjJogWheelCanvas: React.FC<DjJogWheelCanvasProps> = React.memo(
             ctx.lineWidth = 0.8;
             for (let r = hubR + 7; r < vinylR - 4; r += 6) {
               ctx.beginPath();
-              ctx.arc(cx, cy, r, 0, Math.PI * 2);
+              ctx.arc(cx, cy, r, 0, TWO_PI);
               ctx.stroke();
             }
 
@@ -105,14 +120,14 @@ export const DjJogWheelCanvas: React.FC<DjJogWheelCanvasProps> = React.memo(
                 cy,
                 vinylR - 2,
                 -Math.PI * 0.5,
-                -Math.PI * 0.5 + prog * Math.PI * 2
+                -Math.PI * 0.5 + prog * TWO_PI
               );
               ctx.strokeStyle = tel.beatCutActive ? "#DC2626" : accentColor;
               ctx.lineWidth = 2.2;
               ctx.stroke();
             }
 
-            // Rotating vinyl marker needle (scratch/spinback feedback)
+            // Rotating vinyl marker needle (1:1 synchronized with Rust playhead velocity)
             const angle = tel.platterAngleRad - Math.PI * 0.5;
             const mx1 = cx + Math.cos(angle) * (hubR + 3);
             const my1 = cy + Math.sin(angle) * (hubR + 3);
@@ -121,7 +136,11 @@ export const DjJogWheelCanvas: React.FC<DjJogWheelCanvasProps> = React.memo(
             ctx.beginPath();
             ctx.moveTo(mx1, my1);
             ctx.lineTo(mx2, my2);
-            ctx.strokeStyle = tel.reverseActive ? "#DC2626" : "#E8ECF1";
+            ctx.strokeStyle = tel.reverseActive
+              ? "#DC2626"
+              : tel.platterTouched
+                ? accentColor
+                : "#E8ECF1";
             ctx.lineWidth = 2.5;
             ctx.lineCap = "round";
             ctx.stroke();
@@ -129,7 +148,7 @@ export const DjJogWheelCanvas: React.FC<DjJogWheelCanvasProps> = React.memo(
             // Slip mode ghost ring indicator
             if (tel.slipActive) {
               ctx.beginPath();
-              ctx.arc(cx, cy, hubR + 4, 0, Math.PI * 2);
+              ctx.arc(cx, cy, hubR + 4, 0, TWO_PI);
               ctx.strokeStyle = "#22C55E";
               ctx.lineWidth = 1.5;
               ctx.stroke();
@@ -137,14 +156,14 @@ export const DjJogWheelCanvas: React.FC<DjJogWheelCanvasProps> = React.memo(
 
             // Center machined display cap
             ctx.beginPath();
-            ctx.arc(cx, cy, hubR, 0, Math.PI * 2);
+            ctx.arc(cx, cy, hubR, 0, TWO_PI);
             ctx.fillStyle = "#1A1D23";
             ctx.fill();
             ctx.lineWidth = 1.2;
-            ctx.strokeStyle = "#323846";
+            ctx.strokeStyle = tel.platterTouched ? accentColor : "#323846";
             ctx.stroke();
 
-            // Crisp live BPM readout inside spindle display
+            // Crisp live BPM / Scratch speed readout inside spindle display
             ctx.fillStyle = tel.loaded ? "#E8ECF1" : "#5B6475";
             ctx.font = "bold 10px monospace";
             ctx.textAlign = "center";
@@ -153,12 +172,14 @@ export const DjJogWheelCanvas: React.FC<DjJogWheelCanvasProps> = React.memo(
               cx,
               cy + 1
             );
-            ctx.fillStyle = accentColor;
+            ctx.fillStyle = tel.platterTouched ? "#F59E0B" : accentColor;
             ctx.font = "8px monospace";
             ctx.fillText(
-              tel.loaded
-                ? `${tel.pitchPercent >= 0 ? "+" : ""}${tel.pitchPercent.toFixed(1)}%`
-                : `DECK ${deck}`,
+              tel.platterTouched
+                ? `${tel.speed >= 0 ? "+" : ""}${tel.speed.toFixed(1)}x`
+                : tel.loaded
+                  ? `${tel.pitchPercent >= 0 ? "+" : ""}${tel.pitchPercent.toFixed(1)}%`
+                  : `DECK ${deck}`,
               cx,
               cy + 11
             );
@@ -197,10 +218,9 @@ export const DjJogWheelCanvas: React.FC<DjJogWheelCanvasProps> = React.memo(
         pointerId: e.pointerId,
         mode: isOuterRim ? "nudge" : "scratch",
         lastAngle: angle,
-        lastTime: performance.now(),
       };
       if (!isOuterRim) {
-        onJogTouch(true);
+        onPlatterTouch(true);
       }
     };
 
@@ -208,21 +228,24 @@ export const DjJogWheelCanvas: React.FC<DjJogWheelCanvasProps> = React.memo(
       const drag = dragRef.current;
       if (!drag || drag.pointerId !== e.pointerId) return;
 
-      const { angle } = getAngleAndDist(e);
-      let deltaRad = angle - drag.lastAngle;
-      if (deltaRad > Math.PI) deltaRad -= Math.PI * 2;
-      if (deltaRad < -Math.PI) deltaRad += Math.PI * 2;
+      const { angle, dist } = getAngleAndDist(e);
+      if (dist < SPINDLE_MIN_DIST_PX) {
+        return;
+      }
 
-      const now = performance.now();
-      const dtSec = Math.max(0.004, (now - drag.lastTime) / 1000);
+      // Continuous angle unwrap across [-π, π] to prevent 180° wrap jumps
+      let deltaRad = angle - drag.lastAngle;
+      if (deltaRad > Math.PI) deltaRad -= TWO_PI;
+      if (deltaRad < -Math.PI) deltaRad += TWO_PI;
       drag.lastAngle = angle;
-      drag.lastTime = now;
+
+      if (Math.abs(deltaRad) < 1e-5) return;
 
       if (drag.mode === "scratch") {
-        // 33.33 RPM nominal angular velocity = 3.49 rad/s -> velocity ratio
-        const radPerSec = deltaRad / dtSec;
-        const velocity = Math.max(-10, Math.min(10, radPerSec / 3.49));
-        onJogVelocity(velocity);
+        // Authentic 33 1/3 RPM scale: 2π rad = 1.8 s = 86,400 samples @ 48 kHz
+        const sens = Math.max(0.5, Math.min(2.0, scratchSensitivity));
+        const deltaSamples = (deltaRad / TWO_PI) * SAMPLES_PER_VINYL_REV * sens;
+        onPlatterDelta(deltaSamples);
       } else {
         onJogNudge(Math.max(-0.08, Math.min(0.08, deltaRad * 0.25)));
       }
@@ -235,7 +258,7 @@ export const DjJogWheelCanvas: React.FC<DjJogWheelCanvasProps> = React.memo(
         e.currentTarget.releasePointerCapture(e.pointerId);
       }
       if (drag.mode === "scratch") {
-        onJogTouch(false);
+        onPlatterTouch(false);
       }
       dragRef.current = null;
     };
@@ -248,7 +271,7 @@ export const DjJogWheelCanvas: React.FC<DjJogWheelCanvasProps> = React.memo(
         onPointerUp={handlePointerUp}
         onPointerCancel={handlePointerUp}
         style={{ width: size, height: size }}
-        title="Prato Vinil Interativo: arraste o centro para Scratch · arraste a borda externa para Nudge"
+        title="Prato Vinil 33⅓ RPM: arraste o disco para Scratch real (funciona pausado ou tocando) · borda externa para Nudge"
         className="cursor-grab active:cursor-grabbing touch-none select-none shrink-0"
       />
     );

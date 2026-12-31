@@ -54,6 +54,7 @@ pub fn run() {
             // 3. Boot lock-free 48kHz stereo f32 unified audio, mixer, DJ & APO engine
             let audio = AudioEngine::new(
                 config.master_volume,
+                config.sfx_master_gain_db,
                 config.output_device.clone(),
                 &config.mixer,
                 &config.apo,
@@ -112,6 +113,7 @@ pub fn run() {
             commands::get_active_output_device,
             commands::set_output_device,
             commands::set_master_volume,
+            commands::set_sfx_master_gain,
             commands::play_effect,
             commands::play_preview,
             commands::set_item_live_gain,
@@ -164,6 +166,8 @@ pub fn run() {
             commands::dj_jump_hot_cue,
             commands::dj_set_bpm,
             commands::dj_set_deck_params,
+            commands::dj_platter_touch,
+            commands::dj_platter_delta,
             commands::dj_jog_touch,
             commands::dj_jog_velocity,
             commands::dj_jog_nudge,

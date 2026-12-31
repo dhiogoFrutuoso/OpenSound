@@ -55,6 +55,8 @@ export const tauriApi = {
     invoke<string>("set_output_device", { deviceName }),
   setMasterVolume: (volume: number) =>
     invoke<number>("set_master_volume", { volume }),
+  setSfxMasterGain: (gainDb: number, persist: boolean) =>
+    invoke<number>("set_sfx_master_gain", { gainDb, persist }),
 
   playEffect: (id: string) => invoke<void>("play_effect", { id }),
   playPreview: (id: string) => invoke<PreviewState>("play_preview", { id }),
@@ -212,6 +214,10 @@ export const tauriApi = {
     invoke<number>("dj_set_bpm", { deck, itemId, bpm }),
   djSetDeckParams: (payload: DjDeckParamsPayload) =>
     invoke<void>("dj_set_deck_params", { payload }),
+  djPlatterTouch: (deck: DeckId, active: boolean) =>
+    invoke<void>("dj_platter_touch", { deck, active }),
+  djPlatterDelta: (deck: DeckId, deltaSamples: number) =>
+    invoke<void>("dj_platter_delta", { deck, deltaSamples }),
   djJogTouch: (deck: DeckId, active: boolean) =>
     invoke<void>("dj_jog_touch", { deck, active }),
   djJogVelocity: (deck: DeckId, velocity: number) =>

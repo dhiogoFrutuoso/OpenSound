@@ -56,6 +56,7 @@ interface AppStoreState {
   djDecks: Record<DeckId, DjDeckLoadedPayload | null>;
   djLoadingDeck: Record<DeckId, boolean>;
   midiDevices: MidiDeviceInfo[];
+  sfxLastNonMuteDb: number;
 
   setActiveTab: (tab: AppTab) => void;
   setDownloadModalOpen: (open: boolean) => void;
@@ -70,6 +71,8 @@ interface AppStoreState {
   refreshDevices: () => Promise<void>;
   setOutputDevice: (deviceName: string) => Promise<void>;
   setMasterVolume: (volume: number) => Promise<void>;
+  setSfxMasterGain: (gainDb: number, persist: boolean) => void;
+  toggleSfxMute: () => void;
   playEffect: (id: string) => Promise<void>;
   toggleSongPreview: (id: string) => Promise<void>;
   seekPreview: (positionMs: number) => Promise<void>;
@@ -177,6 +180,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   djDecks: { A: null, B: null },
   djLoadingDeck: { A: false, B: false },
   midiDevices: [],
+  sfxLastNonMuteDb: 0,
 
   setActiveTab: (tab) => set({ activeTab: tab }),
   setDownloadModalOpen: (open) => {
@@ -253,6 +257,8 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
         config,
         mixer: config.mixer,
         djConfig: config.dj,
+        sfxLastNonMuteDb:
+          config.sfxMasterGainDb > -59.5 ? config.sfxMasterGainDb : 0,
         apoStatus,
         midiDevices,
         mixerDevices,
@@ -326,6 +332,36 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       await tauriApi.setMasterVolume(clamped);
     } catch (err) {
       get().pushToast("error", `Erro ao ajustar volume master: ${String(err)}`);
+    }
+  },
+
+  setSfxMasterGain: (gainDb, persist) => {
+    const clamped = Math.max(-60, Math.min(6, Number(gainDb.toFixed(1))));
+    set((state) => ({
+      sfxLastNonMuteDb: clamped > -59.5 ? clamped : state.sfxLastNonMuteDb,
+      config: state.config
+        ? { ...state.config, sfxMasterGainDb: clamped }
+        : state.config,
+    }));
+    void tauriApi.setSfxMasterGain(clamped, persist).catch((err) => {
+      if (persist) {
+        get().pushToast(
+          "error",
+          `Erro ao salvar volume do Voicepad (SFX): ${String(err)}`
+        );
+      }
+    });
+  },
+
+  toggleSfxMute: () => {
+    const current = get().config?.sfxMasterGainDb ?? 0;
+    const isMuted = current <= -59.5;
+    if (isMuted) {
+      const restore = get().sfxLastNonMuteDb;
+      get().setSfxMasterGain(restore > -59.5 ? restore : 0, true);
+    } else {
+      set({ sfxLastNonMuteDb: current });
+      get().setSfxMasterGain(-60, true);
     }
   },
 

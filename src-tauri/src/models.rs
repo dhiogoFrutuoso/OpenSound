@@ -23,6 +23,8 @@ impl AudioCategory {
 pub struct AppConfig {
     pub library_dir: String,
     pub master_volume: f32,
+    #[serde(default = "default_sfx_master_gain_db")]
+    pub sfx_master_gain_db: f32,
     pub output_device: Option<String>,
     #[serde(default)]
     pub mixer: MixerConfig,
@@ -30,6 +32,10 @@ pub struct AppConfig {
     pub apo: ApoConfig,
     #[serde(default)]
     pub dj: DjConfig,
+}
+
+fn default_sfx_master_gain_db() -> f32 {
+    0.0
 }
 
 /// Hot cue metadata prepared for Phase 3 (DJ Deck integration).
@@ -964,6 +970,9 @@ pub struct DjDeckTelemetry {
     pub slip_active: bool,
     pub key_lock: bool,
     pub cue_enabled: bool,
+    pub phone_enabled: bool,
+    pub call_enabled: bool,
+    pub platter_touched: bool,
     pub loop_active: bool,
     pub loop_start_ms: u64,
     pub loop_end_ms: u64,
@@ -1097,6 +1106,8 @@ pub struct DjConfig {
     pub cue_mix: f32,
     #[serde(default = "default_cue_volume")]
     pub cue_volume: f32,
+    #[serde(default = "default_scratch_sensitivity")]
+    pub scratch_sensitivity: f32,
     #[serde(default)]
     pub keyboard_mode_enabled: bool,
     #[serde(default)]
@@ -1117,6 +1128,10 @@ fn default_cue_volume() -> f32 {
     0.85
 }
 
+fn default_scratch_sensitivity() -> f32 {
+    1.0
+}
+
 impl Default for DjConfig {
     fn default() -> Self {
         Self {
@@ -1127,6 +1142,7 @@ impl Default for DjConfig {
             cue_device_name: None,
             cue_mix: 0.0,
             cue_volume: 0.85,
+            scratch_sensitivity: 1.0,
             keyboard_mode_enabled: false,
             keybindings: DjKeyboardBindings::default(),
             mini_dock_ids: Vec::new(),
@@ -1147,6 +1163,11 @@ impl DjConfig {
             self.cue_volume.clamp(0.0, 1.5)
         } else {
             0.85
+        };
+        self.scratch_sensitivity = if self.scratch_sensitivity.is_finite() {
+            self.scratch_sensitivity.clamp(0.5, 2.0)
+        } else {
+            1.0
         };
         if self.mini_dock_ids.len() > 6 {
             self.mini_dock_ids.truncate(6);
